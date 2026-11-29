@@ -3,6 +3,8 @@ import { get, post } from '../../api/client';
 import { currentUser } from '../../state/auth';
 import { canWrite } from '../../state/permissions.mjs';
 import { ViewOnlyNote } from '../../components/view-only-note';
+import { MonitorPicker, useMonitorSearch } from '../../components/monitor-picker';
+import { nameOf } from '../../components/monitor-picker-state.mjs';
 import {
   PageHeader, Tabs, SearchInput, SeverityIcon, LoadingPage, ErrorMessage, EmptyState, Modal, relativeTime,
   IncidentStatusPill, INCIDENT_SEVERITY_MAP,
@@ -26,7 +28,7 @@ export function IncidentListPage() {
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState({ ...DEFAULT_FORM });
   const [saving, setSaving] = useState(false);
-  const [monitors, setMonitors] = useState([]);
+  const monitorSearch = useMonitorSearch();
   const [statusPages, setStatusPages] = useState([]);
 
   const role = currentUser.value?.role;
@@ -47,11 +49,8 @@ export function IncidentListPage() {
 
   async function loadDeps() {
     try {
-      const [mon, sp] = await Promise.all([
-        get('/monitors').catch(() => []),
-        get('/status-pages').catch(() => []),
-      ]);
-      setMonitors(mon.monitors || mon || []);
+      monitorSearch.searchNow('');
+      const sp = await get('/status-pages').catch(() => []);
       setStatusPages(sp.status_pages || sp || []);
     } catch (_) {}
   }
@@ -195,23 +194,28 @@ export function IncidentListPage() {
               placeholder="What's happening? (optional)"
             />
           </div>
-          {monitors.length > 0 && (
-            <div class="form-group">
-              <label>Affected Monitors</label>
-              <div style="display: flex; flex-direction: column; gap: 4px; max-height: 140px; overflow-y: auto; border: 1px solid var(--color-border); border-radius: 6px; padding: 8px;">
-                {monitors.map(m => (
-                  <label key={m.id} style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: normal;">
-                    <input
-                      type="checkbox"
-                      checked={form.monitor_ids.includes(m.id)}
-                      onChange={() => toggleMultiSelect('monitor_ids', m.id)}
-                    />
-                    {m.name}
-                  </label>
+          <div class="form-group">
+            <label for="incident-monitor" id="incident-monitor-label">Affected Monitors</label>
+            {form.monitor_ids.length > 0 && (
+              <ul class="picked-monitors">
+                {form.monitor_ids.map(id => (
+                  <li key={id}>
+                    <span>{nameOf(monitorSearch.names, id)}</span>
+                    <button type="button" class="btn btn-xs" aria-label={`Remove ${nameOf(monitorSearch.names, id)}`}
+                      onClick={() => toggleMultiSelect('monitor_ids', id)}>Remove</button>
+                  </li>
                 ))}
-              </div>
-            </div>
-          )}
+              </ul>
+            )}
+            <MonitorPicker id="incident-monitor" labelId="incident-monitor-label" monitors={monitorSearch}
+              value="" exclude={form.monitor_ids} placeholder="Search monitors to add"
+              onSelect={id => { if (id) toggleMultiSelect('monitor_ids', id); }} />
+            {monitorSearch.failed && (
+              <p class="form-help">
+                Could not load your monitors. <button type="button" class="btn btn-sm btn-outline" onClick={() => monitorSearch.retry(form.monitor_ids)}>Retry</button>
+              </p>
+            )}
+          </div>
           {statusPages.length > 0 && (
             <div class="form-group">
               <label>Affected Status Pages</label>

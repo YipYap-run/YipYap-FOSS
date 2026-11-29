@@ -22,6 +22,7 @@ import { TeamsTab } from './teams.jsx';
 import { OrgTab } from './org.jsx';
 import { canWrite, isOrgAdmin, settingsTabDeniedNote, settingsTabReadOnlyNote } from '../../state/permissions.mjs';
 import { UpgradeLink } from '../../components/upgrade-link';
+import { MonitorPicker, useMonitorSearch } from '../../components/monitor-picker';
 import { availableSettingsTabs, visibleSettingsTabs } from './tabs.mjs';
 import { EmailChannelFields } from './email-channel.jsx';
 import { channelAccessNote } from './channel-permissions-logic.mjs';
@@ -176,16 +177,16 @@ const CHANNEL_TYPES = {
     { key: 'mode' }, { key: 'to' }, { key: 'host' }, { key: 'port' }, { key: 'tls_mode' },
     { key: 'username' }, { key: 'password' }, { key: 'from' },
   ]},
-  telnyx_sms:   { label: 'SMS (Telnyx)', fields: [
+  telnyx_sms:   { label: 'SMS', fields: [
     PHONE_FIELD,
   ]},
-  telnyx_voice: { label: 'Voice Call (Telnyx)', fields: [
+  telnyx_voice: { label: 'Voice Call', fields: [
     VOICE_FIELD,
   ]},
-  twilio_sms:   { label: 'SMS (Twilio legacy)', legacy: true, fields: [
+  twilio_sms:   { label: 'SMS (legacy)', legacy: true, fields: [
     PHONE_FIELD,
   ]},
-  twilio_voice: { label: 'Voice Call (Twilio legacy)', legacy: true, fields: [
+  twilio_voice: { label: 'Voice Call (legacy)', legacy: true, fields: [
     VOICE_FIELD,
   ]},
   ntfy: { label: 'ntfy.sh', fields: [
@@ -419,7 +420,7 @@ function ChannelsTab() {
     setShowModal(false);
     resetForm();
     // A full load() would swap the page for the spinner and unmount the
-    // live region before it speaks. The modal is gone, so put focus on a
+    // live area before it speaks. The modal is gone, so put focus on a
     // control that stays.
     load(true);
     setTimeout(() => addChannelBtn.current && addChannelBtn.current.focus(), 0);
@@ -1016,8 +1017,8 @@ function ChannelsTab() {
 
           {editId && isRetiredType(type) && (
             <p class="channel-legacy-note" role="note">
-              Twilio channels are retired. This one still delivers and you can change its number,
-              but new SMS and voice channels use Telnyx.
+              Legacy SMS and voice channels are retired. This one still delivers and you can change
+              its number, but new channels use the SMS and Voice Call types.
             </p>
           )}
 
@@ -1144,21 +1145,21 @@ function ChannelsTab() {
 
 
 /* ─── Status Pages ─── */
-function MonitorConfig({ monitor, orgMonitors, onUpdate, onRemove }) {
+function MonitorConfig({ monitor, monitorSearch, onUpdate, onRemove }) {
+  const pickerId = `sp-monitor-${monitor.id}`;
   return (
     <div class="sp-layout-monitor" data-monitor-id={monitor.id}>
       <div class="form-group">
-        <label>Monitor</label>
-        <select value={monitor.monitor_id} onChange={e => onUpdate({ monitor_id: e.target.value })}>
-          <option value="">Select monitor...</option>
-          {orgMonitors.map(m => <option key={m.id} value={m.id}>{m.name} ({m.type})</option>)}
-        </select>
+        <label for={pickerId} id={`${pickerId}-label`}>Monitor</label>
+        <MonitorPicker id={pickerId} labelId={`${pickerId}-label`} monitors={monitorSearch}
+          value={monitor.monitor_id} onSelect={v => onUpdate({ monitor_id: v })}
+          emptyLabel="Select monitor..." placeholder="Select monitor..." />
       </div>
       <div class="form-group">
         <label>Display Name</label>
         <input type="text" value={monitor.display_name}
           onInput={e => onUpdate({ display_name: e.target.value })}
-          placeholder={orgMonitors.find(m => m.id === monitor.monitor_id)?.name || 'Monitor name'} />
+          placeholder={(monitor.monitor_id && monitorSearch.names[monitor.monitor_id]) || 'Monitor name'} />
       </div>
       <div class="form-group">
         <label>Display Options</label>
@@ -1233,7 +1234,7 @@ function StatusPageTab() {
   const [layoutPageId, setLayoutPageId] = useState(null);
   const [groups, setGroups] = useState([]);
   const [monitors, setMonitors] = useState([]);
-  const [orgMonitors, setOrgMonitors] = useState([]);
+  const monitorSearch = useMonitorSearch();
   const { toasts, toast } = useToast();
   const org = currentOrg.value;
 
@@ -1300,8 +1301,8 @@ function StatusPageTab() {
       const detail = await get(`/status-pages/${pageId}`);
       setGroups(detail.groups || []);
       setMonitors(detail.monitors || []);
-      const allMonitors = await get('/monitors');
-      setOrgMonitors(allMonitors.monitors || allMonitors || []);
+      monitorSearch.searchNow('');
+      monitorSearch.resolve((detail.monitors || []).map(m => m.monitor_id));
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -1440,7 +1441,7 @@ function StatusPageTab() {
         <div style="margin-bottom: 16px;">
           <strong>Ungrouped Monitors</strong>
           {ungroupedMonitors.map((mon) => (
-            <MonitorConfig key={mon.id} monitor={mon} orgMonitors={orgMonitors}
+            <MonitorConfig key={mon.id} monitor={mon} monitorSearch={monitorSearch}
               onUpdate={updates => updateMonitor(mon.id, updates)}
               onRemove={() => removeMonitor(mon.id)} />
           ))}
@@ -1467,7 +1468,7 @@ function StatusPageTab() {
                 </label>
               </div>
               {groupMonitors.map((mon) => (
-                <MonitorConfig key={mon.id} monitor={mon} orgMonitors={orgMonitors}
+                <MonitorConfig key={mon.id} monitor={mon} monitorSearch={monitorSearch}
                   onUpdate={updates => updateMonitor(mon.id, updates)}
                   onRemove={() => removeMonitor(mon.id)} />
               ))}

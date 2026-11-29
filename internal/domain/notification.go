@@ -137,4 +137,5 @@ type AlertAckedMessage struct {
 	MonitorID   string `json:"monitor_id"`
 	MonitorName string `json:"monitor_name,omitempty"`
 	Status      string `json:"status"`
+	Alert       *Alert `json:"alert,omitempty"`
 }

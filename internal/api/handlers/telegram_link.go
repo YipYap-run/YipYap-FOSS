@@ -522,6 +522,9 @@ func (l *telegramLinker) link(ctx context.Context, rawCode string, chat telegram
 		return "That code is not valid. Create a new one in YipYap."
 	}
 	if row.UsedAt != nil {
+		if linkedTo(row, chat) {
+			return alreadyLinkedReply(row)
+		}
 		return "That code was already used. Create a new one in YipYap."
 	}
 	if !now.Before(row.ExpiresAt) {
@@ -549,6 +552,9 @@ func (l *telegramLinker) link(ctx context.Context, rawCode string, chat telegram
 		return "YipYap could not check that code. Try again in a minute."
 	}
 	if !claimed {
+		if again, err := codes.GetByHash(ctx, row.CodeHash); err == nil && again != nil && linkedTo(again, chat) {
+			return alreadyLinkedReply(again)
+		}
 		return "That code was already used or has expired. Create a new one in YipYap."
 	}
 
@@ -570,6 +576,17 @@ func (l *telegramLinker) link(ctx context.Context, rawCode string, chat telegram
 	}
 	slog.Info("telegram link: chat linked", "org_id", row.OrgID, "channel_id", ch.ID, "chat_id", chat.ID)
 	return fmt.Sprintf("Linked. YipYap alerts for the %q channel in %s will post in this chat.", ch.Name, orgName)
+}
+
+func linkedTo(row *domain.TelegramLinkCode, chat telegramChat) bool {
+	return row.LinkedChatID != "" && row.LinkedChatID == strconv.FormatInt(chat.ID, 10)
+}
+
+func alreadyLinkedReply(row *domain.TelegramLinkCode) string {
+	if row.Purpose == domain.TelegramLinkPurposeContactMethod {
+		return "This Telegram account is already linked to your YipYap account. Nothing else to do."
+	}
+	return "This chat is already linked. Nothing else to do."
 }
 
 func (l *telegramLinker) bindChannel(ctx context.Context, row *domain.TelegramLinkCode, chat telegramChat) (*domain.NotificationChannel, string) {

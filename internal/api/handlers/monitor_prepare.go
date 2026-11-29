@@ -49,6 +49,17 @@ func upgradeApplies(err error) bool {
 	return errors.As(err, &pe) && !pe.operatorCap
 }
 
+const (
+	MaxTimeoutSeconds     = 30
+	DefaultTimeoutSeconds = 10
+)
+
+var errTimeoutOutOfRange = fmt.Errorf("timeout_seconds must be between 1 and %d", MaxTimeoutSeconds)
+
+func timeoutInRange(seconds int) bool {
+	return seconds >= 1 && seconds <= MaxTimeoutSeconds
+}
+
 // validMonitorTypes lists the monitor types the checker can run.
 var validMonitorTypes = map[domain.MonitorType]bool{
 	domain.MonitorHTTP:      true,
@@ -119,6 +130,12 @@ func prepareNewMonitor(ctx context.Context, s store.Store, org *domain.Org, m *d
 	}
 	if err := checkIntervalFloor(org, m.IntervalSeconds); err != nil {
 		return err
+	}
+	if m.TimeoutSeconds == 0 {
+		m.TimeoutSeconds = DefaultTimeoutSeconds
+	}
+	if !timeoutInRange(m.TimeoutSeconds) {
+		return errTimeoutOutOfRange
 	}
 
 	m.ID = uuid.New().String()

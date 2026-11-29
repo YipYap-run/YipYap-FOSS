@@ -3,6 +3,7 @@ import { get, post, patch, del } from '../../api/client';
 import { currentUser } from '../../state/auth';
 import { canWrite, isOrgAdmin } from '../../state/permissions.mjs';
 import { ViewOnlyNote } from '../../components/view-only-note';
+import { MonitorPicker, useMonitorSearch } from '../../components/monitor-picker';
 import { PageHeader, Card, SeverityIcon, LoadingPage, ErrorMessage, relativeTime, useToast, ToastContainer, IncidentStatusPill, INCIDENT_SEVERITY_MAP, INCIDENT_STATUS_COLORS } from '../../components/ui';
 import { AuthorName } from '../../components/author-name';
 
@@ -30,7 +31,7 @@ export function IncidentDetailPage({ id }) {
 
   // Monitor link/unlink
   const [showLinkMonitor, setShowLinkMonitor] = useState(false);
-  const [allMonitors, setAllMonitors] = useState([]);
+  const monitorSearch = useMonitorSearch();
   const [selectedMonitorId, setSelectedMonitorId] = useState('');
 
   // Status page link/unlink
@@ -155,11 +156,8 @@ export function IncidentDetailPage({ id }) {
     }
   }
 
-  async function loadMonitors() {
-    try {
-      const data = await get('/monitors');
-      setAllMonitors(data.monitors || data || []);
-    } catch (_) {}
+  function loadMonitors() {
+    monitorSearch.searchNow('');
   }
 
   async function loadStatusPages() {
@@ -476,12 +474,12 @@ export function IncidentDetailPage({ id }) {
             )}
             {canEdit && showLinkMonitor && (
               <div style="margin-top: 8px; display: flex; gap: 6px; align-items: center;">
-                <select value={selectedMonitorId} onChange={e => setSelectedMonitorId(e.target.value)} style="flex: 1; font-size: 0.875rem;">
-                  <option value="">Select monitor...</option>
-                  {allMonitors.filter(m => !(incident.monitor_ids || []).includes(m.id)).map(m => (
-                    <option key={m.id} value={m.id}>{m.name}</option>
-                  ))}
-                </select>
+                <label for="incident-link-monitor" id="incident-link-monitor-label" class="sr-only">Monitor to link</label>
+                <div style="flex: 1; min-width: 0;">
+                  <MonitorPicker id="incident-link-monitor" labelId="incident-link-monitor-label" monitors={monitorSearch}
+                    value={selectedMonitorId} onSelect={setSelectedMonitorId}
+                    exclude={incident.monitor_ids || []} placeholder="Search monitors" />
+                </div>
                 <button class="btn btn-xs btn-primary" disabled={!selectedMonitorId} onClick={() => linkMonitor(selectedMonitorId)}>Link</button>
                 <button class="btn btn-xs" onClick={() => setShowLinkMonitor(false)}>Cancel</button>
               </div>

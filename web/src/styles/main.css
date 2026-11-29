@@ -2460,7 +2460,7 @@ label.required::after {
   pointer-events: none;
 }
 
-.toast-region {
+.toast-area {
   display: flex;
   flex-direction: column;
   gap: 8px;

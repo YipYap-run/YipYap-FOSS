@@ -47,6 +47,16 @@ func addCheck(t *testing.T, s *sqlite.SQLiteStore, monitorID string, status doma
 	if err := s.Checks().Create(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
+	m, err := s.Monitors().GetByID(context.Background(), monitorID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at = at.UTC().Truncate(time.Millisecond)
+	if err := s.MonitorStatus().UpsertBatch(context.Background(), []*domain.MonitorStatus{{
+		MonitorID: monitorID, OrgID: m.OrgID, Status: status, LastCheckedAt: at, StatusSince: at, UpdatedAt: at,
+	}}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func doAlertAction(t *testing.T, h *handlers.AlertHandler, action string, alert *domain.Alert, userID string) *httptest.ResponseRecorder {

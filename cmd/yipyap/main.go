@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/api"
+	"github.com/YipYap-run/YipYap-FOSS/internal/api/handlers"
 	"github.com/YipYap-run/YipYap-FOSS/internal/auth"
 	"github.com/YipYap-run/YipYap-FOSS/internal/bus"
 	"github.com/YipYap-run/YipYap-FOSS/internal/checker"
+	"github.com/YipYap-run/YipYap-FOSS/internal/checkpersist"
 	"github.com/YipYap-run/YipYap-FOSS/internal/config"
 	"github.com/YipYap-run/YipYap-FOSS/internal/contactmethod"
 	"github.com/YipYap-run/YipYap-FOSS/internal/crypto"
@@ -90,6 +92,27 @@ func run() error {
 		return fmt.Errorf("migrations: %w", err)
 	}
 	log.Printf("database ready (driver: %s)", cfg.DBDriver)
+	prepareEditionData(ctx, db)
+
+	gate := wiring.NewStartupGate()
+	httpSrv := &http.Server{
+		Addr:         cfg.ListenAddr,
+		Handler:      gate,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+	defer func() { _ = httpSrv.Close() }()
+	served := make(chan error, 1)
+	go func() { served <- httpSrv.ListenAndServe() }()
+	log.Printf("yipyap listening on %s", cfg.ListenAddr)
+	seedCtx, stopSeedWait := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	err = checkpersist.WaitForSeededStatuses(seedCtx, db, nil)
+	stopSeedWait()
+	if err != nil {
+		log.Println("stopped before monitor status was seeded")
+		return nil
+	}
 
 	// Dev seed.
 	if cfg.DevSeed {
@@ -116,14 +139,9 @@ func run() error {
 	defer func() { _ = msgBus.Close() }()
 
 	// 4. Check scheduler.
-	sched := checker.NewScheduler(db, msgBus, checker.CheckerConfig{
-		Workers:           cfg.CheckerWorkers,
-		ChannelSize:       cfg.CheckerChannelSize,
-		PriorityThreshold: cfg.CheckerPriorityThreshold,
-		BatchSize:         cfg.CheckerBatchSize,
-		BatchWriters:      cfg.CheckerBatchWriters,
-		FlushConcurrency:  cfg.CheckerFlushConcurrency,
-	})
+	checks := wiring.NewMonolithChecks(db, msgBus, cfg)
+	defer checks.Close()
+	sched := checks.Scheduler
 
 	// Event emitter for monitor, alert and maintenance state egress. Shared
 	// by the scheduler, the escalation engine and the maintenance ticker.
@@ -208,6 +226,7 @@ func run() error {
 	if err := wsHub.SubscribeToBus(msgBus); err != nil {
 		return fmt.Errorf("ws hub subscribe: %w", err)
 	}
+	checks.SendChecksOnlyWhenWatched(wsHub.WatchesMonitor)
 
 	// 9. HTTP server.
 	if mail != nil {
@@ -227,6 +246,7 @@ func run() error {
 	// Owner emails when paid channels start and end their grace after a
 	// downgrade. A no-op without SMTP or in the FOSS build.
 	notify.StartPaidChannelNotices(runCtx, db, mail, cfg.PublicBaseURL)
+	onMonitorChange := checks.ApplyChange(runCtx)
 	srv := api.NewServer(db, jwt, msgBus, wsHub, billingClient, billingWebhookSecret, cfg.PublicBaseURL, api.ServerOptions{
 		TestSender:            dispatcher,
 		RegistrationEnabled:   cfg.RegistrationEnabled,
@@ -252,15 +272,10 @@ func run() error {
 		TrustedProxyNets:      api.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs),
 		LifecycleCtx:          runCtx,
 		OTELExportSync:        otelSync,
+		OnMonitorChange:       onMonitorChange,
+		MonitorSummaries:      checks.Live,
+		StatusSink:            checks.Live,
 	})
-	httpSrv := &http.Server{
-		Addr:         cfg.ListenAddr,
-		Handler:      srv,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
 	// 9. Start everything (runCtx defined above when constructing the
 	// HTTP server so the API layer can wire long-lived components into
 	// the same lifecycle).
@@ -285,7 +300,9 @@ func run() error {
 	}
 
 	jobs.StartRetentionPruner(runCtx, db)
-	jobs.StartAccountCleanup(runCtx, db)
+	jobs.StartAccountCleanup(runCtx, db, func(monitorID string) {
+		onMonitorChange(handlers.MonitorDeleted, monitorID)
+	})
 	jobs.StartRollupAggregator(runCtx, db)
 
 	// 10. Graceful shutdown.
@@ -315,8 +332,8 @@ func run() error {
 		evt.Close()
 	}()
 
-	log.Printf("yipyap listening on %s", cfg.ListenAddr)
-	if err := httpSrv.ListenAndServe(); err != http.ErrServerClosed {
+	gate.Serve(srv)
+	if err := <-served; err != http.ErrServerClosed {
 		return err
 	}
 

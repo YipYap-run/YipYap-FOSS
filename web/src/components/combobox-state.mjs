@@ -59,7 +59,7 @@ export function optionId(baseId, value, index) {
   return baseId + '-opt-' + index + '-' + safe;
 }
 
-/* Text for the polite live region after the list changes. */
+/* Text for the polite live area after the list changes. */
 export function resultsMessage(count, query, noun) {
   const n = noun || 'channel';
   const plural = count === 1 ? n : n + 's';

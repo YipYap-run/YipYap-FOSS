@@ -165,8 +165,8 @@ export function FormError({ id, children, class: cls = '', ...props }) {
 }
 
 // FormSuccess is the polite counterpart for confirmations (role="status").
-// The live region stays mounted while empty, because some screen readers
-// skip a status region whose node is inserted together with its text.
+// The live area stays mounted while empty, because some screen readers
+// skip a status area whose node is inserted together with its text.
 export function FormSuccess({ id, children, class: cls = '', ...props }) {
   if (children === false || children === null || children === undefined) children = '';
   return (
@@ -447,17 +447,17 @@ function Toast({ toast: t }) {
   );
 }
 
-// ToastContainer holds two live regions that stay in the DOM even when
+// ToastContainer holds two live areas that stay in the DOM even when
 // empty, so screen readers announce each toast as it is added (WCAG 4.1.3):
-// errors go to an assertive alert region, everything else is polite.
+// errors go to an assertive alert area, everything else is polite.
 export function ToastContainer({ toasts }) {
   const list = toasts || [];
   return (
     <div class="toast-container">
-      <div class="toast-region" role="status" aria-live="polite">
+      <div class="toast-area" role="status" aria-live="polite">
         {list.filter(t => toastRole(t.type) === 'status').map(t => <Toast key={t.id} toast={t} />)}
       </div>
-      <div class="toast-region" role="alert" aria-live="assertive">
+      <div class="toast-area" role="alert" aria-live="assertive">
         {list.filter(t => toastRole(t.type) === 'alert').map(t => <Toast key={t.id} toast={t} />)}
       </div>
     </div>

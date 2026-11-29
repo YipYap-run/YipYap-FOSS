@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,12 +37,10 @@ func TestMonitorList_QueryCountIsFlat(t *testing.T) {
 			if err := s.Monitors().SetLabels(ctx, m.ID, map[string]string{"env": "prod", "idx": fmt.Sprint(i)}); err != nil {
 				t.Fatal(err)
 			}
-			for j := 0; j < 25; j++ {
-				st := domain.StatusUp
-				if j%5 == 0 {
-					st = domain.StatusDown
-				}
-				addCheck(t, s, m.ID, st, now.Add(-time.Duration(j)*time.Minute))
+			status := &domain.MonitorStatus{MonitorID: m.ID, OrgID: alert.OrgID, Status: domain.StatusDown,
+				LastCheckedAt: now, StatusSince: now, Recent: strings.Repeat("duuuu", 4), UpdatedAt: now}
+			if err := s.MonitorStatus().UpsertBatch(ctx, []*domain.MonitorStatus{status}); err != nil {
+				t.Fatal(err)
 			}
 		}
 	}

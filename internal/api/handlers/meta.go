@@ -7,7 +7,7 @@ import (
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 )
 
-func MetaGet(registrationEnabled bool, s store.Store, telegramBotUsername string, _ bool) http.HandlerFunc {
+func MetaGet(registrationEnabled bool, s store.Store, telegramBotUsername string, _ bool, _ *Extensions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, map[string]interface{}{
 			"edition":               "foss",

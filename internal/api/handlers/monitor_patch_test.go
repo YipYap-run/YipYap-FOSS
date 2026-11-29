@@ -160,7 +160,7 @@ func TestMonitorPatch_RejectsBadValues(t *testing.T) {
 		{map[string]any{"name": ""}, "name cannot be empty"},
 		{map[string]any{"type": "http"}, "type cannot be changed"},
 		{map[string]any{"interval_seconds": 0}, "interval_seconds must be greater than 0"},
-		{map[string]any{"timeout_seconds": -1}, "timeout_seconds must be greater than 0"},
+		{map[string]any{"timeout_seconds": -1}, "timeout_seconds must be between 1 and 30"},
 		{map[string]any{"latency_critical_ms": -5}, "cannot be negative"},
 		{map[string]any{"escalation_policy_id": "not-a-policy"}, "escalation_policy_id"},
 	}

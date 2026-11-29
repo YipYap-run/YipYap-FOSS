@@ -2,111 +2,158 @@ package checker
 
 import (
 	"context"
+	"hash/fnv"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
-	"github.com/YipYap-run/YipYap-FOSS/internal/store"
+	"github.com/YipYap-run/YipYap-FOSS/internal/checkpersist"
 )
 
-const flushInterval = 500 * time.Millisecond
+const (
+	flushInterval = 500 * time.Millisecond
+	flushTimeout  = 30 * time.Second
+)
 
-// batchWriter accumulates MonitorCheck results in a buffer and flushes them
-// to the store. Multiple concurrent drain loops prevent a slow DB flush from
-// blocking the channel and causing drops.
-type batchWriter struct {
-	store            store.CheckStore
-	ch               chan *domain.MonitorCheck
-	wg               sync.WaitGroup
-	batchSize        int
-	flushConcurrency int
+type writeQueue struct {
+	mu     sync.Mutex
+	items  []checkpersist.Result
+	closed bool
+	wake   chan struct{}
 }
 
-func newBatchWriter(cs store.CheckStore, cfg CheckerConfig) *batchWriter {
-	bs := cfg.batchSize()
-	bw := &batchWriter{
-		store:            cs,
-		ch:               make(chan *domain.MonitorCheck, cfg.channelSize()),
-		batchSize:        bs,
-		flushConcurrency: cfg.flushConcurrency(),
+func (q *writeQueue) push(r checkpersist.Result, limit int) bool {
+	q.mu.Lock()
+	if q.closed || len(q.items) >= limit {
+		q.mu.Unlock()
+		return false
 	}
-	for range cfg.batchWriters() {
+	q.items = append(q.items, r)
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *writeQueue) take(limit int, all bool) ([]checkpersist.Result, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 || (!all && !q.closed && len(q.items) < limit) {
+		return nil, q.closed
+	}
+	n := min(len(q.items), limit)
+	batch := make([]checkpersist.Result, n)
+	copy(batch, q.items)
+	q.items = q.items[n:]
+	if len(q.items) == 0 {
+		q.items = nil
+	}
+	return batch, q.closed
+}
+
+func (q *writeQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+type batchWriter struct {
+	persister *checkpersist.Persister
+	shards    []*writeQueue
+	wg        sync.WaitGroup
+	batchSize int
+	capacity  int64
+	shardCap  int
+	queued    atomic.Int64
+}
+
+func newBatchWriter(p *checkpersist.Persister, cfg CheckerConfig) *batchWriter {
+	capacity := cfg.channelSize()
+	shardCount := cfg.batchWriters()
+	bw := &batchWriter{
+		persister: p,
+		shards:    make([]*writeQueue, shardCount),
+		batchSize: cfg.batchSize(),
+		capacity:  int64(capacity),
+		shardCap:  max(capacity/2, (capacity+shardCount-1)/shardCount, 1),
+	}
+	for i := range bw.shards {
+		bw.shards[i] = &writeQueue{wake: make(chan struct{}, 1)}
 		bw.wg.Add(1)
-		go bw.loop()
+		go bw.loop(bw.shards[i])
 	}
 	return bw
 }
 
-// Enqueue adds a check result to the write buffer. Non-blocking; if the
-// buffer is full the check is dropped with a warning (prefer losing a single
-// data point over blocking a worker).
-func (bw *batchWriter) Enqueue(c *domain.MonitorCheck) {
-	select {
-	case bw.ch <- c:
-	default:
-		slog.Warn("batch writer buffer full, dropping check", "monitor_id", c.MonitorID)
+func (bw *batchWriter) Enqueue(r checkpersist.Result) {
+	if bw.queued.Add(1) > bw.capacity {
+		bw.queued.Add(-1)
+		slog.Warn("batch writer buffer full, dropping check", "monitor_id", r.Check.MonitorID)
+		return
+	}
+	if !bw.shardFor(r.Check.MonitorID).push(r, bw.shardCap) {
+		bw.queued.Add(-1)
+		slog.Warn("batch writer loop backed up, dropping check", "monitor_id", r.Check.MonitorID)
 	}
 }
 
-// Stop drains remaining checks and returns once all are flushed.
+func (bw *batchWriter) shardFor(monitorID string) *writeQueue {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(monitorID))
+	return bw.shards[h.Sum32()%uint32(len(bw.shards))]
+}
+
 func (bw *batchWriter) Stop() {
-	close(bw.ch)
+	for _, q := range bw.shards {
+		q.close()
+	}
 	bw.wg.Wait()
 }
 
-func (bw *batchWriter) loop() {
+func (bw *batchWriter) loop(q *writeQueue) {
 	defer bw.wg.Done()
 
-	buf := make([]*domain.MonitorCheck, 0, bw.batchSize)
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
 	for {
+		all := false
 		select {
-		case c, ok := <-bw.ch:
-			if !ok {
-				if len(buf) > 0 {
-					bw.flush(buf)
-				}
-				return
-			}
-			buf = append(buf, c)
-			if len(buf) >= bw.batchSize {
-				bw.flush(buf)
-				buf = make([]*domain.MonitorCheck, 0, bw.batchSize)
-			}
+		case <-q.wake:
 		case <-ticker.C:
-			if len(buf) > 0 {
-				bw.flush(buf)
-				buf = make([]*domain.MonitorCheck, 0, bw.batchSize)
-			}
+			all = true
+		}
+		if closed := bw.drain(q, all); closed {
+			return
 		}
 	}
 }
 
-func (bw *batchWriter) flush(batch []*domain.MonitorCheck) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (bw *batchWriter) drain(q *writeQueue, all bool) bool {
+	for {
+		batch, closed := q.take(bw.batchSize, all)
+		if len(batch) == 0 {
+			return closed
+		}
+		bw.queued.Add(-int64(len(batch)))
+		bw.flush(batch)
+	}
+}
+
+func (bw *batchWriter) flush(batch []checkpersist.Result) {
+	if len(batch) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
 	defer cancel()
-
-	ch := make(chan *domain.MonitorCheck, len(batch))
-	for _, c := range batch {
-		ch <- c
+	if _, err := bw.persister.Apply(ctx, batch); err != nil {
+		slog.Error("batch writer: failed to persist checks", "count", len(batch), "error", err)
 	}
-	close(ch)
-
-	workers := min(bw.flushConcurrency, len(batch))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for c := range ch {
-				if err := bw.store.Create(ctx, c); err != nil {
-					slog.Error("batch writer: failed to store check", "monitor_id", c.MonitorID, "error", err)
-				}
-			}
-		}()
-	}
-	wg.Wait()
 }

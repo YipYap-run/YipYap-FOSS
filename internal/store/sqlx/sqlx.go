@@ -105,6 +105,8 @@ type Dialect struct {
 	// " FOR UPDATE SKIP LOCKED"; SQLite (single-writer) uses "".
 	ForUpdateSkipLocked string
 
+	NativePercentile bool
+
 	// Millisecond time args for the cloud-event/reply tables, whose SQLite
 	// columns default to strftime('%Y-%m-%dT%H:%M:%fZ') and are compared
 	// lexicographically (e.g. `expires_at > ?`). SQLite formats a fixed

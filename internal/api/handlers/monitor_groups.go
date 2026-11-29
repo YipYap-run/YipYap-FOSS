@@ -2,13 +2,14 @@ package handlers
 
 import (
 	"net/http"
+	"strconv"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	"github.com/YipYap-run/YipYap-FOSS/internal/api/middleware"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 // MonitorGroupHandler handles monitor group CRUD endpoints.
@@ -41,7 +42,22 @@ func (h *MonitorGroupHandler) List(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, http.StatusInternalServerError, "failed to list monitor groups")
 		return
 	}
-	jsonResponse(w, http.StatusOK, groups)
+	counts, err := gs.CountMonitors(r.Context(), claims.OrgID)
+	if err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to count monitor groups")
+		return
+	}
+	listed := make([]monitorGroupListItem, len(groups))
+	for i, g := range groups {
+		listed[i] = monitorGroupListItem{MonitorGroup: g, MonitorCount: counts[g.ID]}
+	}
+	w.Header().Set("X-Ungrouped-Count", strconv.Itoa(counts[""]))
+	jsonResponse(w, http.StatusOK, listed)
+}
+
+type monitorGroupListItem struct {
+	*domain.MonitorGroup
+	MonitorCount int `json:"monitor_count"`
 }
 
 // monitorGroupDetailResponse wraps a MonitorGroup with its monitors.
@@ -69,19 +85,10 @@ func (h *MonitorGroupHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch monitors in this group.
-	allMonitors, err := h.store.Monitors().ListByOrg(r.Context(), claims.OrgID, store.MonitorFilter{
-		ListParams: store.ListParams{Limit: 500},
-	})
+	groupMonitors, err := listAllMonitors(r.Context(), h.store, claims.OrgID, store.MonitorFilter{GroupID: id})
 	if err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to list monitors")
 		return
-	}
-	var groupMonitors []*domain.Monitor
-	for _, m := range allMonitors {
-		if m.GroupID == id {
-			groupMonitors = append(groupMonitors, m)
-		}
 	}
 
 	jsonResponse(w, http.StatusOK, monitorGroupDetailResponse{

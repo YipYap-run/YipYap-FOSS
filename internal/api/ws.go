@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,11 +39,54 @@ const defaultWSRevalidateInterval = 30 * time.Second
 // The SPA treats every frame as "something changed" and refreshes the open
 // page in the background (web/src/state/live.js).
 type wsMessage struct {
-	Type        string `json:"type"`
-	AlertID     string `json:"alert_id,omitempty"`
-	MonitorID   string `json:"monitor_id"`
-	MonitorName string `json:"monitor_name"`
-	Status      string `json:"status"`
+	Type        string        `json:"type"`
+	AlertID     string        `json:"alert_id,omitempty"`
+	MonitorID   string        `json:"monitor_id"`
+	MonitorName string        `json:"monitor_name"`
+	Status      string        `json:"status"`
+	Alert       *domain.Alert `json:"alert,omitempty"`
+}
+
+const (
+	maxMonitorSubscriptions = 5
+	wsSubscribeBurst        = 20
+	wsSubscribeRefill       = time.Minute / 10
+)
+
+type subscribeBucket struct {
+	tokens   float64
+	refilled time.Time
+}
+
+func (b *subscribeBucket) retryAfter() time.Duration {
+	return time.Duration((1 - b.tokens) * float64(wsSubscribeRefill))
+}
+
+func (b *subscribeBucket) take(now time.Time) bool {
+	if b.refilled.IsZero() {
+		b.tokens = wsSubscribeBurst
+	} else {
+		b.tokens = min(wsSubscribeBurst, b.tokens+float64(now.Sub(b.refilled))/float64(wsSubscribeRefill))
+	}
+	b.refilled = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+type wsErrorFrame struct {
+	Type       string `json:"type"`
+	Code       string `json:"code"`
+	RetryAfter int    `json:"retry_after,omitempty"`
+	ID         string `json:"id,omitempty"`
+}
+
+type wsClientMessage struct {
+	Subscribe   string `json:"subscribe"`
+	Unsubscribe string `json:"unsubscribe"`
+	ID          string `json:"id"`
 }
 
 // client is a single WebSocket connection scoped to an org.
@@ -50,17 +95,28 @@ type wsMessage struct {
 // broadcast racing with teardown can at worst queue a frame nobody reads,
 // never panic on a closed channel.
 type client struct {
-	orgID    string
-	send     chan []byte
-	done     chan struct{}
-	stopOnce sync.Once
+	orgID      string
+	send       chan []byte
+	done       chan struct{}
+	stopOnce   sync.Once
+	watched    map[string]struct{}
+	subscribes subscribeBucket
 }
 
 func newClient(orgID string) *client {
 	return &client{
-		orgID: orgID,
-		send:  make(chan []byte, 32),
-		done:  make(chan struct{}),
+		orgID:   orgID,
+		send:    make(chan []byte, 32),
+		done:    make(chan struct{}),
+		watched: make(map[string]struct{}),
+	}
+}
+
+func (c *client) offer(data []byte) {
+	select {
+	case <-c.done:
+	case c.send <- data:
+	default:
 	}
 }
 
@@ -74,11 +130,13 @@ type Hub struct {
 	mu            sync.RWMutex
 	clients       map[*client]struct{}
 	byOrg         map[string]map[*client]struct{}
+	byMonitor     map[string]map[*client]struct{}
 	allowedOrigin string // derived from publicBaseURL
 
 	// revalidateEvery is the interval between account re-checks on an open
 	// connection. Tests shorten it.
 	revalidateEvery time.Duration
+	now             func() time.Time
 }
 
 // NewHub creates an empty hub. publicBaseURL is used to validate WebSocket
@@ -94,8 +152,10 @@ func NewHub(publicBaseURL string) *Hub {
 	return &Hub{
 		clients:         make(map[*client]struct{}),
 		byOrg:           make(map[string]map[*client]struct{}),
+		byMonitor:       make(map[string]map[*client]struct{}),
 		allowedOrigin:   origin,
 		revalidateEvery: defaultWSRevalidateInterval,
+		now:             time.Now,
 	}
 }
 
@@ -119,6 +179,88 @@ func (h *Hub) unregister(c *client) {
 			delete(h.byOrg, c.orgID)
 		}
 	}
+	for monitorID := range c.watched {
+		h.dropWatcherLocked(c, monitorID)
+	}
+}
+
+func (h *Hub) dropWatcherLocked(c *client, monitorID string) {
+	delete(c.watched, monitorID)
+	watchers := h.byMonitor[monitorID]
+	delete(watchers, c)
+	if len(watchers) == 0 {
+		delete(h.byMonitor, monitorID)
+	}
+}
+
+func (h *Hub) WatchesMonitor(monitorID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.byMonitor[monitorID]) > 0
+}
+
+func (h *Hub) watch(c *client, monitorID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := c.watched[monitorID]; ok {
+		return true
+	}
+	if len(c.watched) >= maxMonitorSubscriptions {
+		return false
+	}
+	c.watched[monitorID] = struct{}{}
+	if h.byMonitor[monitorID] == nil {
+		h.byMonitor[monitorID] = make(map[*client]struct{})
+	}
+	h.byMonitor[monitorID][c] = struct{}{}
+	return true
+}
+
+func (h *Hub) unwatch(c *client, monitorID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := c.watched[monitorID]; ok {
+		h.dropWatcherLocked(c, monitorID)
+	}
+}
+
+func (h *Hub) handleClientMessage(ctx context.Context, s store.Store, c *client, data []byte) {
+	var msg wsClientMessage
+	if err := json.Unmarshal(data, &msg); err != nil || msg.ID == "" {
+		return
+	}
+	switch {
+	case msg.Subscribe == "monitor":
+		h.subscribeMonitor(ctx, s, c, msg.ID)
+	case msg.Unsubscribe == "monitor":
+		h.unwatch(c, msg.ID)
+	}
+}
+
+func (h *Hub) subscribeMonitor(ctx context.Context, s store.Store, c *client, monitorID string) {
+	if !c.subscribes.take(h.now()) {
+		c.offer(rateLimitedFrame(monitorID, c.subscribes.retryAfter()))
+		return
+	}
+	m, err := s.Monitors().GetByID(ctx, monitorID)
+	if err != nil || m.OrgID != c.orgID {
+		c.offer(errorFrame("monitor_not_found"))
+		return
+	}
+	if !h.watch(c, monitorID) {
+		c.offer(errorFrame("too_many_subscriptions"))
+	}
+}
+
+func rateLimitedFrame(monitorID string, wait time.Duration) []byte {
+	seconds := max(1, int(math.Ceil(wait.Seconds())))
+	data, _ := json.Marshal(wsErrorFrame{Type: "error", Code: "rate_limited", RetryAfter: seconds, ID: monitorID})
+	return data
+}
+
+func errorFrame(code string) []byte {
+	data, _ := json.Marshal(wsErrorFrame{Type: "error", Code: code})
+	return data
 }
 
 // broadcast sends data to all clients in the given org. Slow clients that
@@ -128,13 +270,24 @@ func (h *Hub) unregister(c *client) {
 // live map after unlocking races with register/unregister and the runtime
 // aborts on concurrent map iteration and write, which recover cannot catch.
 func (h *Hub) broadcast(orgID string, data []byte) {
+	h.fanOut(h.snapshot(h.byOrg, orgID), data)
+}
+
+func (h *Hub) broadcastToWatchers(monitorID string, data []byte) {
+	h.fanOut(h.snapshot(h.byMonitor, monitorID), data)
+}
+
+func (h *Hub) snapshot(index map[string]map[*client]struct{}, key string) []*client {
 	h.mu.RLock()
-	targets := make([]*client, 0, len(h.byOrg[orgID]))
-	for c := range h.byOrg[orgID] {
+	defer h.mu.RUnlock()
+	targets := make([]*client, 0, len(index[key]))
+	for c := range index[key] {
 		targets = append(targets, c)
 	}
-	h.mu.RUnlock()
+	return targets
+}
 
+func (h *Hub) fanOut(targets []*client, data []byte) {
 	// broadcast runs inside bus callbacks that have no recover of their own
 	// (core NATS subscriptions). Never let a fan-out bug take the process down.
 	defer func() {
@@ -144,13 +297,7 @@ func (h *Hub) broadcast(orgID string, data []byte) {
 	}()
 
 	for _, c := range targets {
-		select {
-		case <-c.done:
-			// Disconnected after the snapshot was taken.
-		case c.send <- data:
-		default:
-			// Client too slow: drop the message rather than block.
-		}
+		c.offer(data)
 	}
 }
 
@@ -200,6 +347,12 @@ func (h *Hub) SubscribeToBus(b bus.Bus) error {
 	if err := b.Subscribe(domain.SubjectAlertChanged, h.handleAlertChanged); err != nil {
 		return err
 	}
+	if err := b.Subscribe(bus.MonitorBroadcastSubject("*"), h.relayByToken(bus.MonitorBroadcastSubject(""), h.broadcast)); err != nil {
+		return err
+	}
+	if err := b.Subscribe(bus.CheckBroadcastSubject("*"), h.relayByToken(bus.CheckBroadcastSubject(""), h.broadcastToWatchers)); err != nil {
+		return err
+	}
 	// The escalation engine broadcasts alert.acknowledged after it stores
 	// an ack from any source (chat button, signed link, Events API).
 	return b.Subscribe("alert.acknowledged", func(_ context.Context, _ string, data []byte) error {
@@ -213,6 +366,7 @@ func (h *Hub) SubscribeToBus(b bus.Bus) error {
 			MonitorName: m.MonitorName,
 			Status:      m.Status,
 			AlertID:     m.AlertID,
+			Alert:       m.Alert,
 		})
 		if err != nil {
 			return nil
@@ -220,6 +374,15 @@ func (h *Hub) SubscribeToBus(b bus.Bus) error {
 		h.broadcast(m.OrgID, frame)
 		return nil
 	})
+}
+
+func (h *Hub) relayByToken(prefix string, deliver func(key string, data []byte)) bus.Handler {
+	return func(_ context.Context, subject string, data []byte) error {
+		if key := strings.TrimPrefix(subject, prefix); key != "" && key != subject {
+			deliver(key, data)
+		}
+		return nil
+	}
 }
 
 // handleAlertChanged relays an alert.changed hint to the alert's org.
@@ -237,6 +400,7 @@ func (h *Hub) handleAlertChanged(_ context.Context, _ string, data []byte) error
 		AlertID:   evt.AlertID,
 		MonitorID: evt.MonitorID,
 		Status:    string(evt.Status),
+		Alert:     evt.Alert,
 	})
 	if err != nil {
 		return nil
@@ -416,14 +580,13 @@ func (h *Hub) ServeWS(jwt *auth.JWTIssuer, s store.Store, checkSession middlewar
 		// the session token itself expires.
 		go h.revalidate(ctx, conn, s, claims, cancel)
 
-		// Read pump: blocks until the client disconnects or ctx is
-		// cancelled. We don't expect any client-to-server messages but
-		// must read to detect close frames.
 		for {
-			if _, _, err := conn.Read(ctx); err != nil {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
 				_ = conn.Close(websocket.StatusNormalClosure, "")
 				return
 			}
+			h.handleClientMessage(ctx, s, c, data)
 		}
 	}
 }

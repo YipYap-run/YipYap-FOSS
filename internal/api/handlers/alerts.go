@@ -120,11 +120,25 @@ func (h *AlertHandler) List(w http.ResponseWriter, r *http.Request) {
 		Statuses:   statuses,
 		Severity:   q.Get("severity"),
 		MonitorID:  q.Get("monitor_id"),
+		Cursor:     q.Get("cursor"),
 	}
+	if filter.Cursor != "" {
+		if _, err := store.DecodeAlertCursor(filter.Cursor); err != nil {
+			errorResponse(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	pageSize := filter.Limit
+	filter.Limit = pageSize + 1
 	alerts, err := h.store.Alerts().ListByOrg(r.Context(), claims.OrgID, filter)
 	if err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to list alerts")
 		return
+	}
+	if len(alerts) > pageSize {
+		alerts = alerts[:pageSize]
+		last := alerts[len(alerts)-1]
+		w.Header().Set("X-Next-Cursor", store.EncodeAlertCursor(last.StartedAt, last.ID))
 	}
 
 	// Batch-fetch monitors for name, type, and endpoint (1 query).

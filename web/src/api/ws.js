@@ -1,8 +1,55 @@
 import { signal } from '@preact/signals';
 import { get } from './client';
+import { rateLimitedWatch } from './ws-retry.mjs';
+import { createFrameListeners } from './frame-listeners.mjs';
 
 export const wsConnected = signal(false);
-export const wsMessages = signal([]);
+
+const frameListeners = createFrameListeners();
+const watchedMonitors = new Map();
+const watchRetries = new Map();
+
+export const onWSFrame = (listener) => frameListeners.add(listener);
+
+const emitFrame = (frame) => frameListeners.emit(frame);
+
+function sendIfOpen(message) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
+
+function retryWatchLater({ id, delayMs }) {
+  if (!watchedMonitors.has(id) || watchRetries.has(id)) return;
+  watchRetries.set(id, setTimeout(() => {
+    watchRetries.delete(id);
+    if (watchedMonitors.has(id)) sendIfOpen({ subscribe: 'monitor', id });
+  }, delayMs));
+}
+
+function cancelWatchRetry(id) {
+  const timer = watchRetries.get(id);
+  if (timer) clearTimeout(timer);
+  watchRetries.delete(id);
+}
+
+export function watchMonitor(id) {
+  if (!id) return () => {};
+  const count = watchedMonitors.get(id) || 0;
+  watchedMonitors.set(id, count + 1);
+  if (count === 0) sendIfOpen({ subscribe: 'monitor', id });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (watchedMonitors.get(id) || 1) - 1;
+    if (left > 0) {
+      watchedMonitors.set(id, left);
+      return;
+    }
+    watchedMonitors.delete(id);
+    cancelWatchRetry(id);
+    sendIfOpen({ unsubscribe: 'monitor', id });
+  };
+}
 
 // Live-update state for the UI: 'idle' (signed out), 'connecting', 'live',
 // 'reconnecting', or 'stopped' (the server refused this session).
@@ -92,15 +139,22 @@ export function connectWS() {
     wsStatus.value = 'live';
     wsStopReason.value = null;
     backoff = 1000;
+    for (const id of watchedMonitors.keys()) {
+      cancelWatchRetry(id);
+      sock.send(JSON.stringify({ subscribe: 'monitor', id }));
+    }
   };
 
   sock.onmessage = (evt) => {
+    let msg;
     try {
-      const msg = JSON.parse(evt.data);
-      wsMessages.value = [msg, ...wsMessages.value.slice(0, 99)];
+      msg = JSON.parse(evt.data);
     } catch (_) {
-      // ignore non-JSON messages
+      return;
     }
+    const limited = rateLimitedWatch(msg);
+    if (limited) retryWatchLater(limited);
+    emitFrame(msg);
   };
 
   sock.onclose = async (evt) => {

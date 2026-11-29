@@ -116,9 +116,9 @@ func (c *HTTPChecker) Check(ctx context.Context, config json.RawMessage) (*Resul
 		result.TLSExpiry = &expiry
 	}
 
-	// Always read the response body (up to 1MB) so it's available for match
+	// Always read the response body (up to 64KB) so it's available for match
 	// rule evaluation. The body is stored on the Result but NOT persisted to DB.
-	body, bodyErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, bodyErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if bodyErr == nil {
 		result.ResponseBody = string(body)
 	}

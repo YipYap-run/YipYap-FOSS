@@ -2,10 +2,12 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
+	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -93,5 +95,15 @@ func TestOrgSSOEnforcedRoundTrip(t *testing.T) {
 	got, err = s.Orgs().GetBySlug(ctx, org.Slug)
 	if err != nil || !got.SSOEnforced {
 		t.Fatalf("GetBySlug sso_enforced = %v, %v", got, err)
+	}
+}
+
+func TestOrgGetUnknownIsErrNotFound(t *testing.T) {
+	s := setupTestDB(t)
+	if _, err := s.Orgs().GetByID(context.Background(), uuid.NewString()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetByID unknown org: %v, want store.ErrNotFound", err)
+	}
+	if _, err := s.Orgs().GetBySlug(context.Background(), "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetBySlug unknown org: %v, want store.ErrNotFound", err)
 	}
 }

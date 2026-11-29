@@ -122,7 +122,7 @@ test('the name limit matches the server', () => {
   assert.equal(NAME_MAX, 100);
 });
 
-test('the page live region names the linked chat', async () => {
+test('the page live area names the linked chat', async () => {
   const { linkedAnnouncement } = await import('../src/pages/settings/telegram-link-state.mjs');
   // GET /telegram/link-codes/{id} with status "linked" carries chat_title.
   assert.equal(linkedAnnouncement({ status: 'linked', channel_id: 'c1', chat_title: ' Ops Room ' }), 'Linked to Ops Room.');
@@ -158,7 +158,7 @@ test('the status line warns once in the last minute of a pending code', () => {
   assert.notEqual(early, late);
   assert.match(late, /less than a minute/);
   // Every tick inside the last minute gives the same text, so the live
-  // region speaks once.
+  // area speaks once.
   assert.equal(statusMessage('pending', '', expiresSoon(59)), statusMessage('pending', '', expiresSoon(2)));
   // The flag only changes pending text.
   assert.equal(statusMessage('linked', 'Ops', true), 'Linked to Ops.');

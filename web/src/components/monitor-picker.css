@@ -1,0 +1,21 @@
+.picked-monitors {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.picked-monitors li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.picked-monitors span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

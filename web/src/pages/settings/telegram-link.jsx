@@ -30,7 +30,7 @@ const announcement = signal('');
 let announceTimer = null;
 
 /* announceTelegramLinked puts "Linked to <chat title>." in the page live
-   region. It clears first so linking a second chat with the same title is
+   area. It clears first so linking a second chat with the same title is
    still read out. */
 export function announceTelegramLinked(res) {
   const msg = linkedAnnouncement(res);
@@ -39,7 +39,7 @@ export function announceTelegramLinked(res) {
   announceTimer = setTimeout(() => { announcement.value = msg; }, 50);
 }
 
-/* TelegramLinkAnnouncer is a polite live region that stays mounted outside
+/* TelegramLinkAnnouncer is a polite live area that stays mounted outside
    the channel modal. Render it once per page that links chats. */
 export function TelegramLinkAnnouncer() {
   return <div class="telegram-link-sr" role="status" aria-live="polite">{announcement.value}</div>;
@@ -245,13 +245,13 @@ export function TelegramLinkPanel({ channelId, name, botUsername, onLinked, onNe
           </li>
         </ol>
       )}
-      {/* Only the state lives in the status region, so screen readers hear
+      {/* Only the state lives in the status area, so screen readers hear
           "linked" or "expired" once, not every minute tick. */}
       <div id={idBase + '-status'} class="telegram-link-status">
         <p role="status" class={state === 'linked' ? 'is-linked' : (pollNote ? 'telegram-link-warn' : '')}>
           {gone ? pollNote : statusMessage(state, linkedTitle, waiting && expiresSoon(left)) + (pollNote ? ' ' + pollNote : '')}
         </p>
-        {/* Outside the live region: sighted users see m:ss, screen readers
+        {/* Outside the live area: sighted users see m:ss, screen readers
             read whole minutes when they reach this line. */}
         {waiting && (
           <p class="telegram-link-countdown">
@@ -424,7 +424,7 @@ export function TelegramContactConnect({ botUsername, onLinked, onClose }) {
           </li>
         </ol>
       )}
-      {/* Only the state lives in the status region, so screen readers hear
+      {/* Only the state lives in the status area, so screen readers hear
           "Connected" or "expired" once, not every minute tick. */}
       <div id={idBase + '-status'} class="telegram-link-status">
         <p role="status" class={linked ? 'is-linked' : (pollNote ? 'telegram-link-warn' : '')}>

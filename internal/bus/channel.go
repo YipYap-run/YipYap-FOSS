@@ -93,6 +93,14 @@ func subjectMatches(pattern, subject string) bool {
 }
 
 func (b *ChannelBus) Publish(ctx context.Context, subject string, data []byte) error {
+	return b.publish(ctx, subject, data, nil)
+}
+
+func (b *ChannelBus) publishDurableWithHeaders(ctx context.Context, subject string, data []byte, _ string, headers map[string]string) error {
+	return b.publish(ctx, subject, data, headers)
+}
+
+func (b *ChannelBus) publish(ctx context.Context, subject string, data []byte, headers map[string]string) error {
 	b.mu.RLock()
 	var snapshot []subscription
 	for pattern, subs := range b.subs {
@@ -121,13 +129,13 @@ func (b *ChannelBus) Publish(ctx context.Context, subject string, data []byte) e
 
 	// Deliver to every broadcast subscriber.
 	for _, s := range broadcast {
-		go func(h Handler) { _ = h(ctx, subject, data) }(s.handler)
+		go s.deliver(ctx, subject, data, headers)
 	}
 
 	// Deliver to exactly one subscriber per queue group.
 	for _, members := range queues {
 		chosen := members[rand.IntN(len(members))]
-		go func(h Handler) { _ = h(ctx, subject, data) }(chosen.handler)
+		go chosen.deliver(ctx, subject, data, headers)
 	}
 
 	return nil
@@ -151,16 +159,50 @@ func (b *ChannelBus) PublishAlert(ctx context.Context, subject string, data []by
 // PullSubscribe adapts QueueSubscribe with an auto-ack Msg wrapper.
 // The consumer name is used as the queue group so that multiple pull
 // consumers on the same subject get competing-consumer semantics.
-func (b *ChannelBus) PullSubscribe(subject, consumer string, handler AckHandler, _ ...PullOpt) error {
-	return b.QueueSubscribe(subject, consumer, func(ctx context.Context, subj string, data []byte) error {
-		msg := &Msg{
-			Subject: subj,
-			Data:    data,
-			Ack:     func() error { return nil },
-			Nak:     func() error { return nil },
-		}
-		return handler(ctx, msg)
-	})
+func (b *ChannelBus) PullSubscribe(subject, consumer string, handler AckHandler, opts ...PullOpt) error {
+	slots := newHandlerSlots(DefaultPullConfig(opts...).Concurrency)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.subs[subject] = append(b.subs[subject], subscription{queue: consumer, withHeaders: func(ctx context.Context, subj string, data []byte, headers map[string]string) error {
+		slots.acquire()
+		defer slots.release()
+		return handler(ctx, autoAckMsg(subj, data, headers))
+	}})
+	return nil
+}
+
+type handlerSlots chan struct{}
+
+func newHandlerSlots(concurrency int) handlerSlots {
+	if concurrency <= 0 {
+		return nil
+	}
+	return make(handlerSlots, concurrency)
+}
+
+func (s handlerSlots) unbounded() bool { return s == nil }
+
+func (s handlerSlots) acquire() {
+	if !s.unbounded() {
+		s <- struct{}{}
+	}
+}
+
+func (s handlerSlots) release() {
+	if !s.unbounded() {
+		<-s
+	}
+}
+
+func autoAckMsg(subject string, data []byte, headers map[string]string) *Msg {
+	return &Msg{
+		Subject:      subject,
+		Data:         data,
+		Headers:      headers,
+		Ack:          func() error { return nil },
+		Nak:          func() error { return nil },
+		NumDelivered: 1,
+	}
 }
 
 func (b *ChannelBus) Close() error {

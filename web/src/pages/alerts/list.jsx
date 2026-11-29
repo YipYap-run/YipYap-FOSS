@@ -1,12 +1,16 @@
 import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
-import { get } from '../../api/client';
-import { useLiveRefresh } from '../../state/live';
+import { get, getWithHeaders } from '../../api/client';
+import { fetchAlertPage, refreshAlertWindow } from '../../api/alerts.mjs';
+import { LoadMoreSentinel } from '../../components/load-more';
+import { useLiveRefresh, useLiveFrames } from '../../state/live';
+import { applyAlertFrame, isAlertFrame, needsAlertRefetch } from '../../state/live-patch.mjs';
 import { PageHeader, Card, SeverityIcon, AlertStatusPill, Tabs, SearchInput, LoadingPage, ErrorMessage, relativeTime } from '../../components/ui';
 import { SeverityTag } from './severity.jsx';
 
 // STATS_WINDOW is how many recent alerts the rollup stats and the 7-day
 // chart are computed from (the API's largest page). The labels say so.
 const STATS_WINDOW = 200;
+const OPEN_STATUSES = new Set(['firing', 'acknowledged']);
 
 // localDayKey is the viewer's local calendar date as YYYY-MM-DD, so an
 // alert at 23:30 local time lands on that day, not the UTC one.
@@ -154,6 +158,8 @@ const TABS = [
 
 export function AlertListPage() {
   const [alerts, setAlerts] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [recent, setRecent] = useState([]);
   const [open, setOpen] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -166,23 +172,48 @@ export function AlertListPage() {
   // already left is dropped instead of overwriting the list.
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const pageGenRef = useRef(0);
+  const alertsRef = useRef(alerts);
+  alertsRef.current = alerts;
+  const cursorRef = useRef(nextCursor);
+  cursorRef.current = nextCursor;
 
   // quiet is a background refresh after a live event: no spinner, and a
   // failed refresh keeps the current list.
   async function load(quiet = false) {
     const forTab = tab;
+    const generation = quiet ? pageGenRef.current : ++pageGenRef.current;
     if (!quiet) {
       setLoading(true);
       setError(null);
     }
     try {
-      const data = await get(`/alerts?status=${encodeURIComponent(forTab)}`);
-      if (tabRef.current !== forTab) return;
-      setAlerts(data.alerts || data || []);
+      const page = await fetchAlertPage({ status: forTab }, getWithHeaders);
+      if (generation !== pageGenRef.current) return;
+      const next = quiet ? refreshAlertWindow(alertsRef.current, cursorRef.current, page) : page;
+      setAlerts(next.alerts);
+      setNextCursor(next.nextCursor);
+      if (!quiet) setLoadingMore(false);
     } catch (err) {
-      if (!quiet && tabRef.current === forTab) setError(err);
+      if (!quiet && generation === pageGenRef.current) setError(err);
     } finally {
-      if (tabRef.current === forTab) setLoading(false);
+      if (generation === pageGenRef.current) setLoading(false);
+    }
+  }
+
+  async function loadMore() {
+    const cursor = cursorRef.current;
+    if (!cursor || loadingMore) return;
+    const generation = pageGenRef.current;
+    setLoadingMore(true);
+    try {
+      const page = await fetchAlertPage({ status: tab, cursor }, getWithHeaders);
+      if (generation !== pageGenRef.current || cursor !== cursorRef.current) return;
+      setAlerts(prev => dedupeById([...prev, ...page.alerts]));
+      setNextCursor(page.nextCursor);
+    } catch (_) {
+    } finally {
+      if (generation === pageGenRef.current) setLoadingMore(false);
     }
   }
 
@@ -198,9 +229,20 @@ export function AlertListPage() {
 
   useEffect(() => { loadStats(); }, []);
 
-  useEffect(() => { load(); }, [tab]);
+  useEffect(() => {
+    setNextCursor(null);
+    setLoadingMore(false);
+    load();
+  }, [tab]);
 
-  useLiveRefresh(() => Promise.all([load(true), loadStats()]));
+  useLiveFrames((frame) => {
+    if (!isAlertFrame(frame)) return;
+    setAlerts(prev => applyAlertFrame(prev, frame).filter(a => a.status === tabRef.current));
+    setOpen(prev => applyAlertFrame(prev, frame).filter(a => OPEN_STATUSES.has(a.status)));
+    setRecent(prev => applyAlertFrame(prev, frame).slice(0, STATS_WINDOW));
+  });
+
+  useLiveRefresh(() => Promise.all([load(true), loadStats()]), { match: needsAlertRefetch });
 
   const current = TABS.find(t => t.key === tab) || TABS[0];
 
@@ -216,7 +258,7 @@ export function AlertListPage() {
 
   return (
     <div class="alerts-page">
-      <PageHeader title="Alerts" subtitle={`${n} ${current.label.toLowerCase()} alert${n === 1 ? '' : 's'}`} />
+      <PageHeader title="Alerts" subtitle={`${n}${nextCursor ? '+' : ''} ${current.label.toLowerCase()} alert${n === 1 && !nextCursor ? '' : 's'}`} />
 
       <StatsCards open={open} recent={recent} />
 
@@ -274,6 +316,7 @@ export function AlertListPage() {
               </a>
             ))
           )}
+          <LoadMoreSentinel active={!!nextCursor} loading={loadingMore} onMore={loadMore} noun="alerts" />
         </div>
       )}
     </div>

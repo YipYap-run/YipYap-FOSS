@@ -24,7 +24,7 @@ func authedChainAllowReadOnlyWrite(s store.Store, authMW func(http.Handler) http
 }
 
 func authedChainWithWriteAccess(s store.Store, authMW func(http.Handler) http.Handler, writeAccess bool) func(http.Handler) http.Handler {
-	mws := []func(http.Handler) http.Handler{authMW, middleware.DisabledAccountGuard(s)}
+	mws := []func(http.Handler) http.Handler{middleware.WithRequestEntities, authMW, middleware.DisabledAccountGuard(s)}
 	mws = append(mws, saasAuthExtras()...)
 	mws = append(mws, middleware.APIKeyScopeGuard())
 	if writeAccess {

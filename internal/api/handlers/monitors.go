@@ -1,35 +1,40 @@
 package handlers
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/api/middleware"
+	"github.com/YipYap-run/YipYap-FOSS/internal/checkpersist"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
-// MonitorChangeKind describes what happened to a monitor.
-type MonitorChangeKind int
+type MonitorChangeKind = domain.MonitorChangeKind
 
 const (
-	MonitorCreated MonitorChangeKind = iota
-	MonitorUpdated
-	MonitorDeleted
+	MonitorCreated = domain.MonitorCreated
+	MonitorUpdated = domain.MonitorUpdated
+	MonitorDeleted = domain.MonitorDeleted
 )
 
 type MonitorHandler struct {
-	store    store.Store
-	onChange func(kind MonitorChangeKind, monitorID string)
+	store      store.Store
+	onChange   func(kind MonitorChangeKind, monitorID string)
+	statusSink checkpersist.TransitionSink
+	extensions *Extensions
 
 	// statsCache caches CheckStats responses per org to avoid repeated
 	// expensive COUNT(*)+MIN/MAX scans.
@@ -73,38 +78,37 @@ type miniCheck struct {
 
 func (h *MonitorHandler) List(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetClaims(r.Context())
-	params := paginationFromQuery(r)
-	q := r.URL.Query()
-	var enabled *bool
-	if e := q.Get("enabled"); e != "" {
-		v := e == "true"
-		enabled = &v
+	filter := monitorFilterFromQuery(r)
+	labels, err := labelFilterFromQuery(r.URL.Query()["label"])
+	if err != nil {
+		errorResponse(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	filter := store.MonitorFilter{
-		ListParams: params,
-		Type:       q.Get("type"),
-		Status:     q.Get("status"),
-		Enabled:    enabled,
+	filter.Labels = labels
+	if filter.Cursor != "" {
+		if _, err := store.DecodeMonitorCursor(filter.Cursor); err != nil {
+			errorResponse(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
 	}
+	pageSize := filter.Limit
+	filter.Limit = pageSize + 1
 	monitors, err := h.store.Monitors().ListByOrg(r.Context(), claims.OrgID, filter)
 	if err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to list monitors")
 		return
 	}
+	if len(monitors) > pageSize {
+		monitors = monitors[:pageSize]
+		last := monitors[len(monitors)-1]
+		w.Header().Set("X-Next-Cursor", store.EncodeMonitorCursor(last.Name, last.ID))
+	}
 
-	// Latest check, recent checks and labels are each one batched query, so
-	// the query count does not grow with the number of monitors (mon-18).
 	ids := make([]string, len(monitors))
 	for i, m := range monitors {
 		ids[i] = m.ID
 	}
-	latestChecks, _ := h.store.Checks().GetLatestByMonitors(r.Context(), ids)
-
-	// Last 20 checks per monitor for the uptime bar and percentage.
-	recentChecksMap, err := h.store.Checks().ListRecentByMonitors(r.Context(), ids, 20)
-	if err != nil {
-		recentChecksMap = nil
-	}
+	statuses := monitorStatuses(r.Context(), h.store, ids)
 
 	if labelsByMonitor, err := h.store.Monitors().GetLabelsByMonitors(r.Context(), ids); err == nil {
 		for _, m := range monitors {
@@ -114,28 +118,161 @@ func (h *MonitorHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result := make([]monitorWithStatus, len(monitors))
+	extensionFields := h.extensions.encodeBatch(r.Context(), monitors)
+	result := make([]any, len(monitors))
 	for i, m := range monitors {
-		result[i] = monitorWithStatus{Monitor: m, Status: "unknown", Endpoint: monitorEndpoint(m)}
-		if c, ok := latestChecks[m.ID]; ok {
-			result[i].Status = string(c.Status)
-			result[i].LatencyMS = &c.LatencyMS
+		var fields map[string]any
+		if extensionFields != nil {
+			fields = extensionFields[i]
 		}
-		if checks, ok := recentChecksMap[m.ID]; ok && len(checks) > 0 {
-			upCount := 0
-			mini := make([]miniCheck, len(checks))
-			for j, c := range checks {
-				mini[j] = miniCheck{Status: string(c.Status)}
-				if c.Status == domain.StatusUp {
-					upCount++
-				}
-			}
-			result[i].RecentChecks = mini
-			pct := float64(upCount) / float64(len(checks)) * 100
-			result[i].UptimePct = &pct
-		}
+		result[i] = withExtensionFields(m, listedMonitor(m, statuses[m.ID]), fields)
 	}
 	jsonResponse(w, http.StatusOK, result)
+}
+
+const maxLabelFilters = 20
+
+func labelFilterFromQuery(values []string) (map[string]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) > maxLabelFilters {
+		return nil, fmt.Errorf("at most %d label filters", maxLabelFilters)
+	}
+	labels := make(map[string]string, len(values))
+	for _, v := range values {
+		key, value, _ := strings.Cut(v, ":")
+		key = strings.TrimSpace(key)
+		if key == "" {
+			return nil, fmt.Errorf("label filter %q has no key", v)
+		}
+		if _, repeated := labels[key]; repeated {
+			return nil, fmt.Errorf("label filter key %q given more than once", key)
+		}
+		labels[key] = strings.TrimSpace(value)
+	}
+	return labels, nil
+}
+
+func monitorFilterFromQuery(r *http.Request) store.MonitorFilter {
+	q := r.URL.Query()
+	var enabled *bool
+	if e := q.Get("enabled"); e != "" {
+		v := e == "true"
+		enabled = &v
+	}
+	return store.MonitorFilter{
+		ListParams: paginationFromQuery(r),
+		Type:       q.Get("type"),
+		Status:     q.Get("status"),
+		Enabled:    enabled,
+		Query:      q.Get("q"),
+		GroupID:    q.Get("group_id"),
+		ServiceID:  q.Get("service_id"),
+		Cursor:     q.Get("cursor"),
+	}
+}
+
+func monitorStatuses(ctx context.Context, s store.Store, ids []string) map[string]*domain.MonitorStatus {
+	provider, ok := s.(store.MonitorStatusProvider)
+	if !ok || len(ids) == 0 {
+		return nil
+	}
+	statuses, err := provider.MonitorStatus().GetByMonitors(ctx, ids)
+	if err != nil {
+		slog.Warn("list monitor status", "error", err)
+		return nil
+	}
+	return statuses
+}
+
+func listedMonitor(m *domain.Monitor, status *domain.MonitorStatus) monitorWithStatus {
+	item := monitorWithStatus{Monitor: m, Status: "unknown", Endpoint: monitorEndpoint(m)}
+	if status == nil {
+		return item
+	}
+	item.Status = string(status.Status)
+	latency := status.LatencyMS
+	item.LatencyMS = &latency
+	if status.Recent == "" {
+		return item
+	}
+	upCount := 0
+	item.RecentChecks = make([]miniCheck, len(status.Recent))
+	for i := range len(status.Recent) {
+		checkStatus := recentCheckStatus(status.Recent[i])
+		item.RecentChecks[i] = miniCheck{Status: string(checkStatus)}
+		if checkStatus == domain.StatusUp {
+			upCount++
+		}
+	}
+	pct := float64(upCount) / float64(len(status.Recent)) * 100
+	item.UptimePct = &pct
+	return item
+}
+
+func recentCheckStatus(c byte) domain.CheckStatus {
+	switch c {
+	case 'd':
+		return domain.StatusDown
+	case 'g':
+		return domain.StatusDegraded
+	default:
+		return domain.StatusUp
+	}
+}
+
+type monitorSummaryCounts struct {
+	Total    int `json:"total"`
+	Enabled  int `json:"enabled"`
+	Up       int `json:"up"`
+	Down     int `json:"down"`
+	Degraded int `json:"degraded"`
+	Unknown  int `json:"unknown"`
+}
+
+func (h *MonitorHandler) Summary(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetClaims(r.Context())
+	total, enabled, err := h.store.Monitors().CountByOrg(r.Context(), claims.OrgID)
+	if err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to count monitors")
+		return
+	}
+	byStatus, err := h.store.Monitors().CountEnabledByStatus(r.Context(), claims.OrgID)
+	if err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to count monitor status")
+		return
+	}
+	counts := monitorSummaryCounts{
+		Total:    total,
+		Enabled:  enabled,
+		Up:       byStatus[domain.StatusUp],
+		Down:     byStatus[domain.StatusDown],
+		Degraded: byStatus[domain.StatusDegraded],
+		Unknown:  byStatus[store.UnknownMonitorStatus],
+	}
+	jsonResponse(w, http.StatusOK, counts)
+}
+
+const allMonitorsPageSize = 500
+
+func listAllMonitors(ctx context.Context, s store.Store, orgID string, filter store.MonitorFilter) ([]*domain.Monitor, error) {
+	filter.Limit = allMonitorsPageSize
+	filter.Offset = 0
+	filter.Cursor = ""
+	var out []*domain.Monitor
+	for {
+		page, err := s.Monitors().ListByOrg(ctx, orgID, filter)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if len(page) < allMonitorsPageSize {
+			return out, nil
+		}
+		last := page[len(page)-1]
+		filter.Cursor = store.EncodeMonitorCursor(last.Name, last.ID)
+	}
 }
 
 // monitorDetailResponse wraps a Monitor with a parsed Endpoint field.
@@ -173,31 +310,39 @@ func (h *MonitorHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Include current status and when it started.
-	if latest, err := h.store.Checks().GetLatest(r.Context(), id); err == nil && latest != nil {
-		resp.Status = string(latest.Status)
-		resp.LastError = latest.Error
-		if since, err := h.store.Checks().GetStatusSince(r.Context(), id, latest.Status); err == nil {
-			resp.StatusSince = since
-		}
+	if current, err := store.CurrentStatus(r.Context(), h.store, id); err == nil && current != nil {
+		resp.Status = string(current.Status)
+		resp.LastError = current.Error
+		since := current.StatusSince
+		resp.StatusSince = &since
 	}
 
 	resp.ServiceName = lookupServiceName(r.Context(), h.store, m.ServiceID)
 
-	jsonResponse(w, http.StatusOK, resp)
+	jsonResponse(w, http.StatusOK, h.extensions.withFields(r.Context(), m, resp))
 }
 
 func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetClaims(r.Context())
 
-	var m domain.Monitor
-	if err := decodeBody(r, &m); err != nil {
+	var raw json.RawMessage
+	if err := decodeBody(r, &raw); err != nil {
 		errorResponse(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
+	var m domain.Monitor
+	if err := json.Unmarshal(raw, &m); err != nil {
+		errorResponse(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	org, err := h.store.Orgs().GetByID(r.Context(), claims.OrgID)
 	if err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to get org")
+		return
+	}
+	extensions, err := h.extensions.decode(withMonitorExtensionOrg(r.Context(), org), claims.OrgID, raw)
+	if err != nil {
+		writeMonitorExtensionError(w, err)
 		return
 	}
 
@@ -212,6 +357,11 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, http.StatusForbidden, err.Error())
 		return
 	}
+	extensions, err = h.extensions.prepare(r.Context(), &m, org, extensions)
+	if err != nil {
+		writeMonitorExtensionError(w, err)
+		return
+	}
 
 	if err := h.store.Monitors().Create(r.Context(), &m); err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to create monitor")
@@ -220,8 +370,14 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if len(m.Labels) > 0 {
 		_ = h.store.Monitors().SetLabels(r.Context(), m.ID, m.Labels)
 	}
+	if err := h.extensions.apply(r.Context(), &m, org, extensions); err != nil {
+		slog.Error("apply monitor extensions", "monitor_id", m.ID, "error", err)
+		_ = h.store.Monitors().Delete(r.Context(), m.ID)
+		errorResponse(w, http.StatusInternalServerError, "failed to create monitor")
+		return
+	}
 	h.notifyChange(MonitorCreated, m.ID)
-	jsonResponse(w, http.StatusCreated, &m)
+	jsonResponse(w, http.StatusCreated, h.extensions.withFields(r.Context(), &m, &m))
 }
 
 func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -234,9 +390,19 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req monitorPatch
-	if err := decodeBody(r, &req); err != nil {
+	var raw json.RawMessage
+	if err := decodeBody(r, &raw); err != nil {
 		errorResponse(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var req monitorPatch
+	if err := json.Unmarshal(raw, &req); err != nil {
+		errorResponse(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	extensions, err := h.extensions.decode(r.Context(), claims.OrgID, raw)
+	if err != nil {
+		writeMonitorExtensionError(w, err)
 		return
 	}
 	if err := req.validate(m); err != nil {
@@ -257,11 +423,18 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	org, err := h.extensions.orgFor(r.Context(), h.store, claims.OrgID)
+	if err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to get org")
+		return
+	}
 	if req.IntervalSeconds != nil {
-		org, err := h.store.Orgs().GetByID(r.Context(), claims.OrgID)
-		if err != nil {
-			errorResponse(w, http.StatusInternalServerError, "failed to get org")
-			return
+		if org == nil {
+			org, err = h.store.Orgs().GetByID(r.Context(), claims.OrgID)
+			if err != nil {
+				errorResponse(w, http.StatusInternalServerError, "failed to get org")
+				return
+			}
 		}
 		if err := checkIntervalFloor(org, *req.IntervalSeconds); err != nil {
 			errorResponse(w, http.StatusForbidden, err.Error())
@@ -279,10 +452,29 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	before := *m
 	req.apply(m)
 	m.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+	extensions, err = h.extensions.prepare(r.Context(), m, org, extensions)
+	if err != nil {
+		writeMonitorExtensionError(w, err)
+		return
+	}
 
 	if err := h.store.Monitors().Update(r.Context(), m); err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to update monitor")
+		return
+	}
+	if err := h.extensions.apply(r.Context(), m, org, extensions); err != nil {
+		slog.Error("apply monitor extensions", "monitor_id", m.ID, "error", err)
+		restored, restoreErr := h.store.Monitors().RestoreIfUnchanged(r.Context(), &before, m)
+		switch {
+		case restoreErr != nil:
+			slog.Error("restore monitor after failed update", "monitor_id", m.ID, "error", restoreErr)
+		case !restored:
+			slog.Warn("monitor changed again before a failed update could be undone, keeping the newer edit", "monitor_id", m.ID)
+		}
+		h.notifyChange(MonitorUpdated, m.ID)
 		errorResponse(w, http.StatusInternalServerError, "failed to update monitor")
 		return
 	}
@@ -291,7 +483,7 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		m.Labels = *req.Labels
 	}
 	h.notifyChange(MonitorUpdated, m.ID)
-	jsonResponse(w, http.StatusOK, m)
+	jsonResponse(w, http.StatusOK, h.extensions.withFields(r.Context(), m, m))
 }
 
 func (h *MonitorHandler) Delete(w http.ResponseWriter, r *http.Request) {
@@ -464,27 +656,27 @@ func (h *MonitorHandler) CheckStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	monitors, err := h.store.Monitors().ListByOrg(r.Context(), claims.OrgID, store.MonitorFilter{
-		ListParams: store.ListParams{Limit: 1000},
-	})
+	monitorCount, _, err := h.store.Monitors().CountByOrg(r.Context(), claims.OrgID)
 	if err != nil {
-		errorResponse(w, http.StatusInternalServerError, "failed to list monitors")
+		errorResponse(w, http.StatusInternalServerError, "failed to count monitors")
 		return
 	}
-	ids := make([]string, len(monitors))
-	for i, m := range monitors {
-		ids[i] = m.ID
+	org, err := h.store.Orgs().GetByID(r.Context(), claims.OrgID)
+	if err != nil {
+		errorResponse(w, http.StatusInternalServerError, "failed to load org")
+		return
 	}
-	agg, err := h.store.Checks().AggregateByOrg(r.Context(), ids)
+	since := time.Now().UTC().AddDate(0, 0, -retentionDaysForPlan(org.Plan))
+	totalChecks, oldest, newest, err := h.store.Checks().OrgCheckStats(r.Context(), claims.OrgID, since)
 	if err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to aggregate checks")
 		return
 	}
 	data := map[string]interface{}{
-		"monitor_count": len(monitors),
-		"total_checks":  agg.TotalChecks,
-		"oldest":        agg.Oldest,
-		"newest":        agg.Newest,
+		"monitor_count": monitorCount,
+		"total_checks":  totalChecks,
+		"oldest":        oldest,
+		"newest":        newest,
 	}
 	h.statsCache.Store(claims.OrgID, cachedStats{
 		data:      data,
@@ -731,11 +923,99 @@ func (h *MonitorHandler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		Metadata:  string(meta),
 		CheckedAt: now,
 	}
-	if err := h.store.Checks().Create(r.Context(), check); err != nil {
+	if err := RecordIngestedCheck(r.Context(), h.store, h.statusSink, m, check, true); err != nil {
+		slog.Warn("heartbeat status update", "monitor_id", m.ID, "error", err)
 		errorResponse(w, http.StatusInternalServerError, "failed to record heartbeat")
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func RecordIngestedCheck(ctx context.Context, s store.Store, sink checkpersist.TransitionSink, m *domain.Monitor, check *domain.MonitorCheck, ping bool) error {
+	if err := recordIngestedStatus(ctx, s, sink, m, check, ping); err != nil {
+		return err
+	}
+	if err := s.Checks().Create(ctx, check); err != nil {
+		slog.Warn("ingested check stored in monitor status, history write failed", "monitor_id", m.ID, "error", err)
+	}
+	return nil
+}
+
+func (h *MonitorHandler) SetExtensions(x *Extensions) {
+	h.extensions = x
+}
+
+func (h *MonitorHandler) SetStatusSink(sink checkpersist.TransitionSink) {
+	h.statusSink = sink
+}
+
+func recordIngestedStatus(ctx context.Context, s store.Store, sink checkpersist.TransitionSink, m *domain.Monitor, check *domain.MonitorCheck, ping bool) error {
+	provider, ok := s.(store.MonitorStatusProvider)
+	if !ok {
+		return nil
+	}
+	statuses := provider.MonitorStatus()
+	at := check.CheckedAt.UTC().Truncate(time.Millisecond)
+	prev, err := statuses.Get(ctx, m.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	next := ingestedStatus(prev, m, check, ping)
+	if next != nil {
+		if err := statuses.UpsertBatch(ctx, []*domain.MonitorStatus{next}); err != nil {
+			return err
+		}
+		if prev == nil || prev.Status != next.Status {
+			announceStatusChange(ctx, sink, prev, check, next)
+		}
+	}
+	if !ping {
+		return nil
+	}
+	return statuses.TouchPing(ctx, m.ID, m.OrgID, at)
+}
+
+func ingestedStatus(prev *domain.MonitorStatus, m *domain.Monitor, check *domain.MonitorCheck, ping bool) *domain.MonitorStatus {
+	if ping {
+		if prev != nil && prev.Status == domain.StatusUp {
+			return nil
+		}
+		return heartbeatUpStatus(prev, m, check.CheckedAt.UTC().Truncate(time.Millisecond))
+	}
+	next, historyOnly := checkpersist.SingleSourceEvaluator{}.Evaluate(prev, checkpersist.Result{Check: *check, OrgID: m.OrgID, Type: m.Type})
+	if historyOnly {
+		return nil
+	}
+	next.UpdatedAt = time.Now().UTC()
+	return &next
+}
+
+func announceStatusChange(ctx context.Context, sink checkpersist.TransitionSink, prev *domain.MonitorStatus, check *domain.MonitorCheck, next *domain.MonitorStatus) {
+	if sink == nil {
+		return
+	}
+	t := checkpersist.Transition{MonitorID: next.MonitorID, OrgID: next.OrgID, To: next.Status, Check: *check, Status: *next}
+	if prev != nil {
+		t.From = prev.Status
+	}
+	sink.Transitioned(ctx, t)
+}
+
+func heartbeatUpStatus(prev *domain.MonitorStatus, m *domain.Monitor, at time.Time) *domain.MonitorStatus {
+	next := &domain.MonitorStatus{
+		MonitorID:     m.ID,
+		OrgID:         m.OrgID,
+		Status:        domain.StatusUp,
+		LastCheckedAt: at,
+		StatusSince:   at,
+		Recent:        checkpersist.PrependRecent("", domain.StatusUp),
+		LastPingAt:    &at,
+		UpdatedAt:     at,
+	}
+	if prev != nil {
+		next.Recent = checkpersist.PrependRecent(prev.Recent, domain.StatusUp)
+	}
+	return next
 }
 
 // validateRunbookURL rejects dangerous URI schemes (javascript:, data:, etc.)

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
+	"github.com/google/uuid"
 )
 
 func setupTestDB(t *testing.T) *SQLiteStore {
@@ -83,7 +83,6 @@ func createTestMonitor(t *testing.T, s *SQLiteStore, orgID string) *domain.Monit
 		Config:          json.RawMessage(`{"url":"https://example.com"}`),
 		IntervalSeconds: 60,
 		TimeoutSeconds:  10,
-		Regions:         []string{"us-east-1"},
 		Enabled:         true,
 		CreatedAt:       now,
 		UpdatedAt:       now,

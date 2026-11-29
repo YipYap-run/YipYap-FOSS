@@ -1,7 +1,7 @@
 // Run with: cd web && npm test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { toastLifetime, toastRegion, testResultLifetime, trapFocusIndex, pushDialog, removeDialog, isTopDialog, FOCUSABLE } from './ui-logic.mjs';
+import { toastLifetime, toastArea, testResultLifetime, trapFocusIndex, pushDialog, removeDialog, isTopDialog, FOCUSABLE } from './ui-logic.mjs';
 
 test('error toasts stay until dismissed, others time out', () => {
   assert.equal(toastLifetime('error'), null);
@@ -10,10 +10,10 @@ test('error toasts stay until dismissed, others time out', () => {
   assert.equal(toastLifetime(undefined), 3000);
 });
 
-test('errors go to the alert region, the rest to the polite status region', () => {
-  assert.equal(toastRegion('error'), 'alert');
-  assert.equal(toastRegion('success'), 'status');
-  assert.equal(toastRegion('warning'), 'status');
+test('errors go to the alert area, the rest to the polite status area', () => {
+  assert.equal(toastArea('error'), 'alert');
+  assert.equal(toastArea('success'), 'status');
+  assert.equal(toastArea('warning'), 'status');
 });
 
 test('a failed channel Test stays, a sent one clears', () => {

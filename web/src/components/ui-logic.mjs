@@ -7,9 +7,9 @@ export function toastLifetime(type) {
   return type === 'error' ? null : 3000;
 }
 
-// Which live region a toast goes in: errors interrupt (role=alert), the
+// Which live area a toast goes in: errors interrupt (role=alert), the
 // rest wait for a pause (role=status, aria-live=polite).
-export function toastRegion(type) {
+export function toastArea(type) {
   return type === 'error' ? 'alert' : 'status';
 }
 

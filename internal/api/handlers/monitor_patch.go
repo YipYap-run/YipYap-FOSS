@@ -26,7 +26,6 @@ type monitorPatch struct {
 	LatencyCriticalMS  *int                `json:"latency_critical_ms"`
 	DownSeverity       *domain.Severity    `json:"down_severity"`
 	DegradedSeverity   *domain.Severity    `json:"degraded_severity"`
-	Regions            *[]string           `json:"regions"`
 	EscalationPolicyID *string             `json:"escalation_policy_id"`
 	IntegrationKey     *string             `json:"integration_key"`
 	RunbookURL         *string             `json:"runbook_url"`
@@ -57,8 +56,8 @@ func (p *monitorPatch) validate(m *domain.Monitor) error {
 	if p.IntervalSeconds != nil && *p.IntervalSeconds <= 0 {
 		return errors.New("interval_seconds must be greater than 0")
 	}
-	if p.TimeoutSeconds != nil && *p.TimeoutSeconds <= 0 {
-		return errors.New("timeout_seconds must be greater than 0")
+	if p.TimeoutSeconds != nil && !timeoutInRange(*p.TimeoutSeconds) {
+		return errTimeoutOutOfRange
 	}
 	if p.LatencyWarningMS != nil && *p.LatencyWarningMS < 0 {
 		return errors.New("latency_warning_ms cannot be negative")
@@ -98,7 +97,6 @@ func (p *monitorPatch) apply(m *domain.Monitor) {
 	setIf(&m.LatencyCriticalMS, p.LatencyCriticalMS)
 	setIf(&m.DownSeverity, p.DownSeverity)
 	setIf(&m.DegradedSeverity, p.DegradedSeverity)
-	setIf(&m.Regions, p.Regions)
 	setIf(&m.EscalationPolicyID, p.EscalationPolicyID)
 	setIf(&m.IntegrationKey, p.IntegrationKey)
 	setIf(&m.RunbookURL, p.RunbookURL)
