@@ -248,21 +248,26 @@ func TestAckLinkThroughEngine(t *testing.T) {
 		t.Fatalf("status = %d: %s", code, body)
 	}
 	deadline := time.Now().Add(5 * time.Second)
+	acked := false
+	var events []*domain.AlertEvent
 	for time.Now().Before(deadline) {
 		a, _ := f.store.Alerts().GetByID(ctx, f.alert.ID)
 		if a != nil && a.Status == domain.AlertAcknowledged {
 			if a.AcknowledgedBy != f.user.ID {
 				t.Fatalf("acknowledged_by = %q", a.AcknowledgedBy)
 			}
-			events, _ := f.store.Alerts().ListEvents(ctx, f.alert.ID)
+			acked = true
+			events, _ = f.store.Alerts().ListEvents(ctx, f.alert.ID)
 			for _, e := range events {
 				if e.EventType == domain.EventAck && strings.Contains(string(e.Detail), `"via":"link"`) {
 					return
 				}
 			}
-			t.Fatalf("no ack event with via=link: %+v", events)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("alert was not acknowledged")
+	if !acked {
+		t.Fatal("alert was not acknowledged")
+	}
+	t.Fatalf("no ack event with via=link: %+v", events)
 }
