@@ -13,6 +13,7 @@ type MonitorGroupStore interface {
 	ListByOrg(ctx context.Context, orgID string) ([]*domain.MonitorGroup, error)
 	Update(ctx context.Context, g *domain.MonitorGroup) error
 	Delete(ctx context.Context, id string) error
+	CountMonitors(ctx context.Context, orgID string) (map[string]int, error)
 }
 
 // MonitorGroupProvider is implemented by concrete store types that support

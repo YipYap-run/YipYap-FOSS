@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
+	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 )
 
 // OrgStore implements store.OrgStore across SQL backends.
@@ -79,11 +80,14 @@ func (s *OrgStore) Update(ctx context.Context, org *domain.Org) error {
 func (s *OrgStore) Delete(ctx context.Context, id string) error {
 	// Clean up rows that reference a parent by id but declare neither
 	// org_id nor a foreign key, so ON DELETE CASCADE does not reach them.
-	_, _ = s.q.ExecContext(ctx,
-		`DELETE FROM alert_status_page_refs WHERE alert_id IN (SELECT id FROM alerts WHERE org_id = ?)`, id)
-	for _, stmt := range orgDeleteExtras {
-		_, _ = s.q.ExecContext(ctx, stmt, id)
+	if err := afterOrgDelete.readyFor(s.q); err != nil {
+		return err
 	}
+	if err := orgDeleteRecorders.record(ctx, s.q, s.d, id); err != nil {
+		return err
+	}
+	runDeleteExtras(ctx, s.q, orgAlertCleanup, "org", id)
+	runDeleteExtras(ctx, s.q, orgDeleteExtras, "org", id)
 
 	// Delete every org_id-bearing table. Their children are removed by
 	// ON DELETE CASCADE (foreign_keys=ON). Ordering matters only for two
@@ -112,12 +116,32 @@ func (s *OrgStore) Delete(ctx context.Context, id string) error {
 		"org_settings",
 		"org_paid_channel_notices",
 	}
-	for _, table := range tables {
-		_, _ = s.q.ExecContext(ctx,
-			`DELETE FROM `+table+` WHERE org_id = ?`, id)
+	runDeleteExtras(ctx, s.q, orgTableDeletes(tables), "org", id)
+	if _, err := s.q.ExecContext(ctx, `DELETE FROM orgs WHERE id = ?`, id); err != nil {
+		return err
 	}
-	_, err := s.q.ExecContext(ctx, `DELETE FROM orgs WHERE id = ?`, id)
-	return err
+	return runDeleteHooksAfterCommit(ctx, s.q, &afterOrgDelete, id)
+}
+
+const orgColumns = `id, name, slug, plan, oncall_display, mfa_required, mfa_grace_days, sso_enforced, promo_expires_at, promo_grace_days, paid_grace_until, created_at, updated_at`
+
+func (s *OrgStore) ListPage(ctx context.Context, afterID string, limit int) ([]*domain.Org, error) {
+	rows, err := s.q.QueryContext(ctx,
+		`SELECT `+orgColumns+` FROM orgs WHERE id > ? ORDER BY id LIMIT ?`, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*domain.Org
+	for rows.Next() {
+		o, err := s.scanOrg(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
 }
 
 func (s *OrgStore) scanOrg(row Scanner) (*domain.Org, error) {
@@ -129,7 +153,7 @@ func (s *OrgStore) scanOrg(row Scanner) (*domain.Org, error) {
 	var paidGraceUntil Time
 	if err := row.Scan(&o.ID, &o.Name, &o.Slug, &plan, &o.OncallDisplay, &mfaRequired, &o.MFAGraceDays, &ssoEnforced, &promoExpiresAt, &o.PromoGraceDays, &paidGraceUntil, &createdAt, &updatedAt); err != nil {
 		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("org not found")
+			return nil, fmt.Errorf("org not found: %w", store.ErrNotFound)
 		}
 		return nil, err
 	}

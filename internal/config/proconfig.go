@@ -38,7 +38,6 @@ type ProConfig struct {
 	CheckerPriorityThreshold int
 	CheckerBatchSize         int
 	CheckerBatchWriters      int
-	CheckerFlushConcurrency  int
 
 	// Transactional email (password resets, etc.)
 	SMTPHost string

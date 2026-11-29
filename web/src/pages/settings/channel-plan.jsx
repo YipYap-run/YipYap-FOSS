@@ -91,7 +91,7 @@ export function channelTestNoteId(id) {
 
 // ChannelTestNote explains a Test the server refused (rate limit, plan,
 // quota, or a check that could not run). The Test button points at it with
-// aria-describedby, and the list's live region announces it once.
+// aria-describedby, and the list's live area announces it once.
 // A note with dismissible set (a failed Test) shows a Dismiss button and
 // stays until it is used or the next Test runs.
 export function ChannelTestNote({ channel, note, onDismiss }) {
@@ -121,7 +121,7 @@ export function ChannelTestNote({ channel, note, onDismiss }) {
 // useTestCooldowns tracks Test cooldowns from 429 answers, keyed by limit
 // scope ('org' covers every channel, 'phone' SMS and voice). When the
 // last one ends the buttons re-enable and the rate notes are cleared.
-// announcement is the text for one polite live region on the list.
+// announcement is the text for one polite live area on the list.
 export function useTestCooldowns(setTestNotes) {
   const [cooldowns, setCooldowns] = useState({});
   const [announcement, setAnnouncement] = useState('');

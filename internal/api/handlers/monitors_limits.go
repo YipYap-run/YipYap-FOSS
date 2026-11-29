@@ -33,11 +33,11 @@ func checkMonitorLimitN(ctx context.Context, s store.Store, orgID string, _ *dom
 	if max <= 0 {
 		return nil
 	}
-	monitors, err := s.Monitors().ListByOrg(ctx, orgID, store.MonitorFilter{ListParams: store.ListParams{Limit: max + 1}})
+	inUse, _, err := s.Monitors().CountByOrg(ctx, orgID)
 	if err != nil {
 		return fmt.Errorf("failed to count monitors")
 	}
-	if len(monitors)+n > max {
+	if inUse+n > max {
 		return &limits.CapError{Resource: "monitors", Max: max, Env: limits.EnvMaxMonitors}
 	}
 	return nil

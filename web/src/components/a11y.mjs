@@ -35,7 +35,7 @@ export function toastDuration(message, type) {
   return Math.min(TOAST_MAX_MS, Math.max(TOAST_MIN_MS, len * 60));
 }
 
-// Errors go to an assertive alert region; everything else is polite.
+// Errors go to an assertive alert area; everything else is polite.
 export function toastRole(type) {
   return type === 'error' ? 'alert' : 'status';
 }

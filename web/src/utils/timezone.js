@@ -125,7 +125,7 @@ function zoneLabel(zone, now) {
 
 // timeZoneGroups returns options for a time zone <select>: a "Suggested"
 // group with the given zones first, then every zone the browser knows,
-// grouped by region and labelled by city with its current UTC offset. The
+// grouped by area and labelled by city with its current UTC offset. The
 // city comes first so typing a city name jumps to it in the native select.
 export function timeZoneGroups(suggested = []) {
   const now = Date.now();
@@ -133,13 +133,13 @@ export function timeZoneGroups(suggested = []) {
   const groups = new Map();
   for (const z of new Set([...allZones(), ...pinned.filter(z => z !== 'UTC')])) {
     const slash = z.indexOf('/');
-    const region = slash === -1 ? 'Other' : z.slice(0, slash);
-    if (!groups.has(region)) groups.set(region, []);
-    groups.get(region).push({ value: z, label: zoneLabel(z, now) });
+    const area = slash === -1 ? 'Other' : z.slice(0, slash);
+    if (!groups.has(area)) groups.set(area, []);
+    groups.get(area).push({ value: z, label: zoneLabel(z, now) });
   }
-  const regions = [...groups.keys()].sort((a, b) => (a === 'Other') - (b === 'Other') || a.localeCompare(b));
+  const areas = [...groups.keys()].sort((a, b) => (a === 'Other') - (b === 'Other') || a.localeCompare(b));
   return {
     suggested: pinned.map(z => ({ value: z, label: z === 'UTC' ? 'UTC' : `${z.replace(/_/g, ' ')} (${formatOffset(zoneOffsetMinutes(now, z))})` })),
-    groups: regions.map(r => ({ region: r, zones: groups.get(r).sort((a, b) => a.label.localeCompare(b.label)) })),
+    groups: areas.map(r => ({ area: r, zones: groups.get(r).sort((a, b) => a.label.localeCompare(b.label)) })),
   };
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
@@ -59,6 +60,9 @@ func (s *MonitorStateStore) ListByOrg(ctx context.Context, orgID string) ([]*dom
 }
 
 func (s *MonitorStateStore) Update(ctx context.Context, st *domain.MonitorState) error {
+	if err := touchMonitorsUsingState(ctx, s.q, s.d, st.ID); err != nil {
+		return err
+	}
 	res, err := s.q.ExecContext(ctx,
 		`UPDATE org_monitor_states SET name = ?, slug = ?, health_class = ?, severity = ?, color = ?, position = ?
 		 WHERE id = ?`,
@@ -71,6 +75,9 @@ func (s *MonitorStateStore) Update(ctx context.Context, st *domain.MonitorState)
 }
 
 func (s *MonitorStateStore) Delete(ctx context.Context, id string) error {
+	if err := touchMonitorsUsingState(ctx, s.q, s.d, id); err != nil {
+		return err
+	}
 	res, err := s.q.ExecContext(ctx, `DELETE FROM org_monitor_states WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -140,6 +147,15 @@ func scanMonitorStateRow(r Scanner) (*domain.MonitorState, error) {
 	return &st, nil
 }
 
+func touchMonitorsUsingState(ctx context.Context, q Queryable, d Dialect, stateID string) error {
+	return touchMonitors(ctx, q, d, `id IN (SELECT monitor_id FROM monitor_match_rules WHERE state_id = ?)`, stateID)
+}
+
+func touchMonitors(ctx context.Context, q Queryable, d Dialect, where string, args ...any) error {
+	_, err := q.ExecContext(ctx, `UPDATE monitors SET updated_at = ? WHERE `+where, append([]any{d.TimeArg(time.Now())}, args...)...)
+	return err
+}
+
 // MonitorMatchRuleStore implements store.MonitorMatchRuleStore across SQL backends.
 type MonitorMatchRuleStore struct {
 	q Queryable
@@ -151,13 +167,34 @@ func NewMonitorMatchRuleStore(q Queryable, d Dialect) *MonitorMatchRuleStore {
 	return &MonitorMatchRuleStore{q: q, d: d}
 }
 
-func (s *MonitorMatchRuleStore) ListByMonitor(ctx context.Context, monitorID string) ([]*domain.MonitorMatchRule, error) {
-	rows, err := s.q.QueryContext(ctx,
-		`SELECT r.id, r.monitor_id, r.position, r.status_code, r.status_code_min, r.status_code_max,
+const matchRuleSelect = `SELECT r.id, r.monitor_id, r.position, r.status_code, r.status_code_min, r.status_code_max,
 		        r.body_match, r.body_match_mode, r.header_match, r.header_value, r.header_match_mode, r.state_id,
 		        s.name, s.color, s.health_class
 		 FROM monitor_match_rules r
-		 LEFT JOIN org_monitor_states s ON s.id = r.state_id
+		 LEFT JOIN org_monitor_states s ON s.id = r.state_id`
+
+const matchRuleBatchSize = 500
+
+func (s *MonitorMatchRuleStore) MonitorIDsUsingState(ctx context.Context, stateID string) ([]string, error) {
+	rows, err := s.q.QueryContext(ctx,
+		`SELECT DISTINCT monitor_id FROM monitor_match_rules WHERE state_id = ? ORDER BY monitor_id`, stateID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *MonitorMatchRuleStore) ListByMonitor(ctx context.Context, monitorID string) ([]*domain.MonitorMatchRule, error) {
+	rows, err := s.q.QueryContext(ctx, matchRuleSelect+`
 		 WHERE r.monitor_id = ?
 		 ORDER BY r.position`, monitorID)
 	if err != nil {
@@ -167,42 +204,79 @@ func (s *MonitorMatchRuleStore) ListByMonitor(ctx context.Context, monitorID str
 
 	var out []*domain.MonitorMatchRule
 	for rows.Next() {
-		var rule domain.MonitorMatchRule
-		var statusCode, statusCodeMin, statusCodeMax sql.NullInt64
-		var stateName, stateColor, healthClass sql.NullString
-		if err := rows.Scan(&rule.ID, &rule.MonitorID, &rule.Position,
-			&statusCode, &statusCodeMin, &statusCodeMax,
-			&rule.BodyMatch, &rule.BodyMatchMode, &rule.HeaderMatch, &rule.HeaderValue, &rule.HeaderMatchMode,
-			&rule.StateID, &stateName, &stateColor, &healthClass); err != nil {
+		rule, err := scanMatchRule(rows)
+		if err != nil {
 			return nil, err
 		}
-		if statusCode.Valid {
-			v := int(statusCode.Int64)
-			rule.StatusCode = &v
-		}
-		if statusCodeMin.Valid {
-			v := int(statusCodeMin.Int64)
-			rule.StatusCodeMin = &v
-		}
-		if statusCodeMax.Valid {
-			v := int(statusCodeMax.Int64)
-			rule.StatusCodeMax = &v
-		}
-		if stateName.Valid {
-			rule.StateName = stateName.String
-		}
-		if stateColor.Valid {
-			rule.StateColor = stateColor.String
-		}
-		if healthClass.Valid {
-			rule.HealthClass = healthClass.String
-		}
-		out = append(out, &rule)
+		out = append(out, rule)
 	}
 	return out, rows.Err()
 }
 
+func (s *MonitorMatchRuleStore) ListByMonitors(ctx context.Context, monitorIDs []string) (map[string][]domain.MonitorMatchRule, error) {
+	out := make(map[string][]domain.MonitorMatchRule)
+	for start := 0; start < len(monitorIDs); start += matchRuleBatchSize {
+		chunk := monitorIDs[start:min(start+matchRuleBatchSize, len(monitorIDs))]
+		if err := s.collectRules(ctx, chunk, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *MonitorMatchRuleStore) collectRules(ctx context.Context, monitorIDs []string, out map[string][]domain.MonitorMatchRule) error {
+	args := make([]any, len(monitorIDs))
+	for i, id := range monitorIDs {
+		args[i] = id
+	}
+	rows, err := s.q.QueryContext(ctx, matchRuleSelect+`
+		 WHERE r.monitor_id IN (?`+strings.Repeat(", ?", len(monitorIDs)-1)+`)
+		 ORDER BY r.monitor_id, r.position`, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		rule, err := scanMatchRule(rows)
+		if err != nil {
+			return err
+		}
+		out[rule.MonitorID] = append(out[rule.MonitorID], *rule)
+	}
+	return rows.Err()
+}
+
+func scanMatchRule(r Scanner) (*domain.MonitorMatchRule, error) {
+	var rule domain.MonitorMatchRule
+	var statusCode, statusCodeMin, statusCodeMax sql.NullInt64
+	var stateName, stateColor, healthClass sql.NullString
+	if err := r.Scan(&rule.ID, &rule.MonitorID, &rule.Position,
+		&statusCode, &statusCodeMin, &statusCodeMax,
+		&rule.BodyMatch, &rule.BodyMatchMode, &rule.HeaderMatch, &rule.HeaderValue, &rule.HeaderMatchMode,
+		&rule.StateID, &stateName, &stateColor, &healthClass); err != nil {
+		return nil, err
+	}
+	rule.StatusCode = intPtr(statusCode)
+	rule.StatusCodeMin = intPtr(statusCodeMin)
+	rule.StatusCodeMax = intPtr(statusCodeMax)
+	rule.StateName = stateName.String
+	rule.StateColor = stateColor.String
+	rule.HealthClass = healthClass.String
+	return &rule, nil
+}
+
+func intPtr(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	n := int(v.Int64)
+	return &n
+}
+
 func (s *MonitorMatchRuleStore) ReplaceForMonitor(ctx context.Context, monitorID string, rules []*domain.MonitorMatchRule) error {
+	if err := touchMonitors(ctx, s.q, s.d, `id = ?`, monitorID); err != nil {
+		return err
+	}
 	if _, err := s.q.ExecContext(ctx, `DELETE FROM monitor_match_rules WHERE monitor_id = ?`, monitorID); err != nil {
 		return err
 	}

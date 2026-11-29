@@ -88,7 +88,7 @@ export function isFinalStatus(status) {
 }
 
 // soon is true in the last minute of a pending code. The status line is a
-// live region, so the text changes once when the minute starts, not on
+// live area, so the text changes once when the minute starts, not on
 // every tick.
 export function statusMessage(status, chatTitle, soon = false) {
   switch (status) {
@@ -174,9 +174,9 @@ export function nameChangedSinceCode(codeName, currentName) {
   return a !== '' && a !== b;
 }
 
-// What the page-level live region says once a chat is linked. The form
+// What the page-level live area says once a chat is linked. The form
 // closes on link, so its own status line is gone before a screen reader
-// can read it; the page keeps a region that outlives the modal.
+// can read it; the page keeps an area that outlives the modal.
 export function linkedAnnouncement(res) {
   const title = res && typeof res.chat_title === 'string' ? res.chat_title.trim() : '';
   return statusMessage('linked', title);

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"time"
@@ -16,9 +17,10 @@ import (
 
 // BulkImportHandler handles bulk resource import.
 type BulkImportHandler struct {
-	store    store.Store
-	channels *NotificationChannelHandler
-	onChange func(kind MonitorChangeKind, monitorID string)
+	store      store.Store
+	channels   *NotificationChannelHandler
+	onChange   func(kind MonitorChangeKind, monitorID string)
+	extensions *Extensions
 }
 
 // NewBulkImportHandler creates a new BulkImportHandler. platformEmail says
@@ -84,6 +86,10 @@ type importSummary struct {
 
 // SetOnChange registers the callback single create uses, so imported
 // monitors are scheduled right away.
+func (h *BulkImportHandler) SetExtensions(x *Extensions) {
+	h.extensions = x
+}
+
 func (h *BulkImportHandler) SetOnChange(fn func(kind MonitorChangeKind, monitorID string)) {
 	h.onChange = fn
 }
@@ -200,6 +206,9 @@ func (h *BulkImportHandler) Import(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	monitors := make([]*domain.Monitor, 0, len(req.Monitors))
+	monitorExtensions := make([]monitorExtensionValues, 0, len(req.Monitors))
+	rawMonitors := importMonitorBodies(raw, len(req.Monitors))
+	ctx = h.extensions.batchContext(ctx, org)
 	for i, m := range req.Monitors {
 		prefix := fmt.Sprintf("monitors[%d]", i)
 		if m.Name == "" {
@@ -214,8 +223,8 @@ func (h *BulkImportHandler) Import(w http.ResponseWriter, r *http.Request) {
 			enabled = *m.Enabled
 		}
 		timeoutSec := m.TimeoutSeconds
-		if timeoutSec <= 0 {
-			timeoutSec = 10
+		if timeoutSec == 0 {
+			timeoutSec = DefaultTimeoutSeconds
 		}
 		mon := &domain.Monitor{
 			Name:               m.Name,
@@ -230,11 +239,30 @@ func (h *BulkImportHandler) Import(w http.ResponseWriter, r *http.Request) {
 			AutoResolve:        true,
 			Labels:             m.Labels,
 		}
+		extensions, err := h.extensions.decode(ctx, claims.OrgID, rawMonitors[i])
+		if err != nil && !errors.Is(err, ErrInvalidMonitorExtension) {
+			writeMonitorExtensionError(w, err)
+			return
+		}
+		if err != nil {
+			addErr(prefix, err)
+			continue
+		}
 		if err := prepareNewMonitor(ctx, h.store, org, mon, now); err != nil {
 			addErr(prefix, err)
 			continue
 		}
+		extensions, err = h.extensions.prepare(ctx, mon, org, extensions)
+		if err != nil && !errors.Is(err, ErrInvalidMonitorExtension) {
+			writeMonitorExtensionError(w, err)
+			return
+		}
+		if err != nil {
+			addErr(prefix, err)
+			continue
+		}
 		monitors = append(monitors, mon)
+		monitorExtensions = append(monitorExtensions, extensions)
 	}
 
 	if len(errs) > 0 {
@@ -350,6 +378,12 @@ func (h *BulkImportHandler) Import(w http.ResponseWriter, r *http.Request) {
 		if len(mon.Labels) > 0 {
 			_ = h.store.Monitors().SetLabels(ctx, mon.ID, mon.Labels)
 		}
+		if err := h.extensions.apply(ctx, mon, org, monitorExtensions[i]); err != nil {
+			slog.Error("apply monitor extensions", "monitor_id", mon.ID, "error", err)
+			_ = h.store.Monitors().Delete(ctx, mon.ID)
+			summary.Errors = append(summary.Errors, fmt.Sprintf("monitors[%d] %q: failed to create", i, mon.Name))
+			continue
+		}
 		if h.onChange != nil {
 			h.onChange(MonitorCreated, mon.ID)
 		}
@@ -426,6 +460,16 @@ func importShapeErrors(raw json.RawMessage) []string {
 		}
 	}
 	return errs
+}
+
+func importMonitorBodies(raw json.RawMessage, n int) []json.RawMessage {
+	var top struct {
+		Monitors []json.RawMessage `json:"monitors"`
+	}
+	_ = json.Unmarshal(raw, &top)
+	bodies := make([]json.RawMessage, n)
+	copy(bodies, top.Monitors)
+	return bodies
 }
 
 // importDecodeHint turns a JSON type error into a message that names the

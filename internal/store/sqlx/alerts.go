@@ -88,8 +88,22 @@ func (s *AlertStore) ListByOrg(ctx context.Context, orgID string, filter store.A
 		args = append(args, filter.MonitorID)
 	}
 
-	query += " ORDER BY started_at DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, filter.Offset)
+	if filter.Cursor != "" {
+		after, err := store.DecodeAlertCursor(filter.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		startedAt := s.d.TimeArg(after.StartedAt)
+		query += " AND started_at <= ? AND (started_at < ? OR id > ?)"
+		args = append(args, startedAt, startedAt, after.ID)
+	}
+
+	query += " ORDER BY started_at DESC, id ASC LIMIT ?"
+	args = append(args, limit)
+	if filter.Cursor == "" {
+		query += " OFFSET ?"
+		args = append(args, filter.Offset)
+	}
 
 	rows, err := s.q.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store/sqlite"
+	"github.com/google/uuid"
 )
 
 func newRollupTestStore(t *testing.T) *sqlite.SQLiteStore {
@@ -48,7 +48,6 @@ func seedRollupOrgMonitor(t *testing.T, s store.Store) string {
 		Config:          json.RawMessage(`{"url":"https://example.com"}`),
 		IntervalSeconds: 60,
 		TimeoutSeconds:  10,
-		Regions:         []string{"us-east-1"},
 		Enabled:         true,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -155,6 +154,9 @@ func TestRunRollupsAsOfDaily(t *testing.T) {
 	asOf := time.Date(2026, 5, 24, 0, 0, 0, 0, time.UTC)
 	dayStart := time.Date(2026, 5, 23, 0, 0, 0, 0, time.UTC)
 	lastHourStart := time.Date(2026, 5, 23, 23, 0, 0, 0, time.UTC)
+	if err := jobStateOf(t, s).Set(ctx, rollupLastHourKey, dayStart.Add(-time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 
 	// Check in the last hour of the previous day (counts for both hourly and daily).
 	if err := s.Checks().Create(ctx, &domain.MonitorCheck{
@@ -185,11 +187,12 @@ func TestRunRollupsAsOfDaily(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hourly) != 1 || hourly[0].CheckCount != 1 || hourly[0].UptimePct != 100.0 {
-		t.Fatalf("unexpected hourly rollup: %+v", hourly)
+	if len(hourly) != 2 {
+		t.Fatalf("unexpected hourly rollups: %+v", hourly)
 	}
-	if !hourly[0].PeriodStart.Equal(lastHourStart) {
-		t.Fatalf("hourly period_start: want %v, got %v", lastHourStart, hourly[0].PeriodStart)
+	last := hourly[len(hourly)-1]
+	if last.CheckCount != 1 || last.UptimePct != 100.0 || !last.PeriodStart.Equal(lastHourStart) {
+		t.Fatalf("unexpected last hourly rollup: %+v", last)
 	}
 
 	daily, err := s.Checks().GetRollups(ctx, monitorID, "daily")
@@ -208,5 +211,154 @@ func TestRunRollupsAsOfDaily(t *testing.T) {
 	}
 	if d.FailureCount != 1 || d.UptimePct != 50.0 {
 		t.Fatalf("daily uptime: want 50%% / 1 failure, got %+v", d)
+	}
+}
+
+func TestRollupKeepsTheHourOfAMonitorDisabledMidHour(t *testing.T) {
+	s := newRollupTestStore(t)
+	ctx := context.Background()
+	monitorID := seedRollupOrgMonitor(t, s)
+	asOf := time.Date(2026, 5, 24, 2, 0, 0, 0, time.UTC)
+	hourStart := asOf.Add(-time.Hour)
+	for i, st := range []domain.CheckStatus{domain.StatusUp, domain.StatusDown} {
+		if err := s.Checks().Create(ctx, &domain.MonitorCheck{ID: uuid.NewString(), MonitorID: monitorID, Status: st, LatencyMS: 10, CheckedAt: hourStart.Add(time.Duration(i+1) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := s.Monitors().GetByID(ctx, monitorID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Enabled = false
+	if err := s.Monitors().Update(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runRollupsAsOf(ctx, s, asOf); err != nil {
+		t.Fatal(err)
+	}
+	rollups, err := s.Checks().GetRollups(ctx, monitorID, "hourly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rollups) != 1 || rollups[0].CheckCount != 2 || rollups[0].FailureCount != 1 {
+		t.Fatalf("hourly rollups %+v, want the two checks from before the monitor was paused", rollups)
+	}
+}
+
+type upsertCounter struct {
+	store.CheckStore
+	single, batches int
+}
+
+func (c *upsertCounter) UpsertRollup(ctx context.Context, r *domain.MonitorRollup) error {
+	c.single++
+	return c.CheckStore.UpsertRollup(ctx, r)
+}
+
+func (c *upsertCounter) UpsertRollups(ctx context.Context, rollups []*domain.MonitorRollup) error {
+	c.batches++
+	return c.CheckStore.UpsertRollups(ctx, rollups)
+}
+
+type upsertCountingStore struct {
+	*sqlite.SQLiteStore
+	checks *upsertCounter
+}
+
+func (s upsertCountingStore) Checks() store.CheckStore { return s.checks }
+
+func TestRollupUpsertsOneBatchPerHour(t *testing.T) {
+	s := newRollupTestStore(t)
+	ctx := context.Background()
+	asOf := time.Date(2026, 5, 24, 2, 0, 0, 0, time.UTC)
+	for range 3 {
+		id := seedRollupOrgMonitor(t, s)
+		for hour := 1; hour <= rollupTrailingHours; hour++ {
+			if err := s.Checks().Create(ctx, &domain.MonitorCheck{ID: uuid.NewString(), MonitorID: id, Status: domain.StatusUp, LatencyMS: 5, CheckedAt: asOf.Add(-time.Duration(hour)*time.Hour + time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	counter := &upsertCounter{CheckStore: s.Checks()}
+	if err := runRollupsAsOf(ctx, upsertCountingStore{SQLiteStore: s, checks: counter}, asOf); err != nil {
+		t.Fatal(err)
+	}
+	if want := rollupTrailingHours + 1; counter.single != 0 || counter.batches != want {
+		t.Fatalf("%d single and %d batch upserts, want 0 and %d: one per trailing hour and one for the day that ended", counter.single, counter.batches, want)
+	}
+}
+
+type aggregatedIDs struct {
+	store.CheckStore
+	ids map[string]bool
+}
+
+func (a *aggregatedIDs) AggregateRollups(ctx context.Context, ids []string, period string, start, end time.Time) ([]*domain.MonitorRollup, error) {
+	for _, id := range ids {
+		a.ids[id] = true
+	}
+	return a.CheckStore.AggregateRollups(ctx, ids, period, start, end)
+}
+
+type aggregatingStore struct {
+	*sqlite.SQLiteStore
+	checks *aggregatedIDs
+}
+
+func (s aggregatingStore) Checks() store.CheckStore { return s.checks }
+
+func pauseMonitor(t *testing.T, s store.Store, id string) {
+	t.Helper()
+	m, err := s.Monitors().GetByID(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Enabled = false
+	if err := s.Monitors().Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRollupSkipsPausedMonitorsWithoutChecks(t *testing.T) {
+	s := newRollupTestStore(t)
+	ctx := context.Background()
+	asOf := time.Date(2026, 5, 24, 2, 0, 0, 0, time.UTC)
+	idle := seedRollupOrgMonitor(t, s)
+	pauseMonitor(t, s, idle)
+	active := seedRollupOrgMonitor(t, s)
+
+	seen := &aggregatedIDs{CheckStore: s.Checks(), ids: map[string]bool{}}
+	if err := runRollupsAsOf(ctx, aggregatingStore{SQLiteStore: s, checks: seen}, asOf); err != nil {
+		t.Fatal(err)
+	}
+	if seen.ids[idle] || !seen.ids[active] {
+		t.Fatalf("aggregated %v, want the enabled monitor and not the idle paused one", seen.ids)
+	}
+}
+
+func TestDailyRollupKeepsAMonitorPausedEarlierThatDay(t *testing.T) {
+	s := newRollupTestStore(t)
+	ctx := context.Background()
+	monitorID := seedRollupOrgMonitor(t, s)
+	dayStart := time.Date(2026, 5, 23, 0, 0, 0, 0, time.UTC)
+	morning := dayStart.Add(9 * time.Hour)
+	if err := s.Checks().Create(ctx, &domain.MonitorCheck{ID: uuid.NewString(), MonitorID: monitorID, Status: domain.StatusUp, LatencyMS: 5, CheckedAt: morning.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRollupsAsOf(ctx, s, morning.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	pauseMonitor(t, s, monitorID)
+
+	if err := runRollupsAsOf(ctx, s, dayStart.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	daily, err := s.Checks().GetRollups(ctx, monitorID, "daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(daily) != 1 || daily[0].CheckCount != 1 {
+		t.Fatalf("daily rollups %+v, want the morning check of the monitor paused before the day ended", daily)
 	}
 }

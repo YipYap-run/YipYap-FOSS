@@ -175,6 +175,9 @@ func TestTelegramContactLinkFromPrivateChat(t *testing.T) {
 	if status, _ := env.contactStatus(other, code.ID); status != http.StatusNotFound {
 		t.Fatalf("admin read another user's code: %d", status)
 	}
+	if reply := env.sendFromChat(privateChat(4242, "jane"), "/start "+code.Code); !strings.Contains(reply, "already linked") {
+		t.Fatalf("repeat reply = %q", reply)
+	}
 	// The code works once.
 	if reply := env.sendFromChat(privateChat(5151, "mallory"), "/start "+code.Code); !strings.Contains(reply, "already used") {
 		t.Fatalf("reuse reply = %q", reply)
@@ -292,7 +295,7 @@ func TestTelegramContactCodeExpiredOrUsed(t *testing.T) {
 	if reply := env.sendFromChat(privateChat(4242, "jane"), "/start "+used.Code); !strings.Contains(reply, "Connected") {
 		t.Fatalf("first reply = %q", reply)
 	}
-	if reply := env.sendFromChat(privateChat(4242, "jane"), "/start "+used.Code); !strings.Contains(reply, "already used") {
+	if reply := env.sendFromChat(privateChat(4242, "jane"), "/start "+used.Code); !strings.Contains(reply, "already linked") {
 		t.Fatalf("used reply = %q", reply)
 	}
 }

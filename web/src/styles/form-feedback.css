@@ -28,7 +28,7 @@
   margin-bottom: 16px;
 }
 
-/* FormSuccess stays mounted as a live region; hide the box while empty. */
+/* FormSuccess stays mounted as a live area; hide the box while empty. */
 .form-success.form-feedback:empty {
   padding: 0;
   margin: 0;

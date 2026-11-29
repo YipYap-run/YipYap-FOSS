@@ -21,7 +21,7 @@ func DisabledAccountGuard(s store.Store) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			user, err := s.Users().GetByID(r.Context(), claims.UserID)
+			user, err := RequestUser(r.Context(), s, claims.UserID)
 			if err != nil {
 				// An API key whose creator row is gone is orphaned; the
 				// endpoint's own authorization decides whether it works.

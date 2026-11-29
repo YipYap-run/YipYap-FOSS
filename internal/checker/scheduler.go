@@ -3,72 +3,60 @@ package checker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/YipYap-run/YipYap-FOSS/internal/bus"
+	"github.com/YipYap-run/YipYap-FOSS/internal/checkpersist"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/events"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 	"github.com/YipYap-run/YipYap-FOSS/internal/telemetry"
-)
-
-const (
-	subjectCheckDue = "check.due"
-	queueCheckers   = "checkers"
+	"github.com/YipYap-run/YipYap-FOSS/internal/ticking"
 )
 
 // AlertEvent is the payload published to the bus on alert trigger/recover.
 type AlertEvent struct {
-	OrgID       string             `json:"org_id"`
-	MonitorID   string             `json:"monitor_id"`
-	MonitorName string             `json:"monitor_name"`
-	Status      domain.CheckStatus `json:"status"`
-	LatencyMS   int                `json:"latency_ms"`
-	StatusCode  int                `json:"status_code,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	CheckedAt   time.Time          `json:"checked_at"`
+	OrgID        string             `json:"org_id"`
+	MonitorID    string             `json:"monitor_id"`
+	MonitorName  string             `json:"monitor_name"`
+	Status       domain.CheckStatus `json:"status"`
+	LatencyMS    int                `json:"latency_ms"`
+	StatusCode   int                `json:"status_code,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	CheckedAt    time.Time          `json:"checked_at"`
+	TransitionAt time.Time          `json:"transition_at,omitzero"`
 }
 
-// checkDueMsg is published by tickers and consumed by workers via queue group.
-type checkDueMsg struct {
-	MonitorID string `json:"monitor_id"`
+type dueCheck struct {
+	entry *ticking.Entry
 }
 
-// Scheduler manages running checks on intervals for each enabled monitor.
-//
-// In a multi-instance deployment, every instance runs tickers for all monitors
-// (tickers are cheap  - just timers). When a tick fires, a check.due message is
-// published to the bus. Workers compete via QueueSubscribe so only ONE instance
-// executes the actual check. This avoids duplicate HTTP/TCP/DNS calls.
-//
-// Check execution is parallelised via a bounded worker pool (checkWorkers
-// goroutines reading from checkCh). This prevents a large number of monitors
-// from serialising through a single NATS callback and starving short-interval
-// monitors.
 type Scheduler struct {
-	store    store.Store
-	bus      bus.Bus
-	cfg      CheckerConfig
-	monitors map[string]*monitorRunner
-	monMu    sync.RWMutex // protects monitors map (reads >> writes)
+	store  store.Store
+	bus    bus.Bus
+	cfg    CheckerConfig
+	ticker *ticking.Scheduler
+
+	lifeMu    sync.Mutex
+	persister *checkpersist.Persister
+	tickerRun chan struct{}
 
 	// lastStatus tracks the last known status per monitor for state-change
-	// detection. Separate mutex to avoid contention with the monitors map.
+	// detection.
 	lastStatus map[string]domain.CheckStatus
 	statusMu   sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	priorityCh chan checkDueMsg // high-priority checks (short intervals)
-	checkCh    chan checkDueMsg // regular-priority checks
-	wg         sync.WaitGroup  // tracks worker goroutines
-	bw         *batchWriter    // async check result writer
+	priorityCh chan dueCheck
+	checkCh    chan dueCheck
+	wg         sync.WaitGroup
+	bw         *batchWriter
 
 	// emitter publishes monitor lifecycle events on state transitions.
 	// A nil emitter disables emission (the default); wire one in via
@@ -78,6 +66,12 @@ type Scheduler struct {
 	// orgRec records each org's check results for that org's own OTLP
 	// export. Nil disables it.
 	orgRec telemetry.OrgRecorder
+
+	sink checkpersist.TransitionSink
+}
+
+func (s *Scheduler) SetTransitionSink(sink checkpersist.TransitionSink) {
+	s.sink = sink
 }
 
 // SetOrgRecorder attaches the per-org metric recorder. Must be called
@@ -117,7 +111,6 @@ type CheckerConfig struct {
 	PriorityThreshold int // interval (seconds) at or below which monitors get priority (default 15)
 	BatchSize         int // checks per DB flush batch (default 256)
 	BatchWriters      int // concurrent drain→flush loops (default 4)
-	FlushConcurrency  int // parallel DB writers per flush (default 32)
 }
 
 func (c CheckerConfig) workers() int           { return orDefault(c.Workers, 512) }
@@ -125,7 +118,6 @@ func (c CheckerConfig) channelSize() int       { return orDefault(c.ChannelSize,
 func (c CheckerConfig) priorityThreshold() int { return orDefault(c.PriorityThreshold, 15) }
 func (c CheckerConfig) batchSize() int         { return orDefault(c.BatchSize, 256) }
 func (c CheckerConfig) batchWriters() int      { return orDefault(c.BatchWriters, 4) }
-func (c CheckerConfig) flushConcurrency() int  { return orDefault(c.FlushConcurrency, 32) }
 
 func orDefault(v, def int) int {
 	if v > 0 {
@@ -134,125 +126,66 @@ func orDefault(v, def int) int {
 	return def
 }
 
-type monitorRunner struct {
-	monitor domain.Monitor
-	ticker  *time.Ticker
-	cancel  context.CancelFunc
-	done    chan struct{}
-}
-
 // NewScheduler creates a new Scheduler. Pass a zero-value CheckerConfig for defaults.
 func NewScheduler(s store.Store, b bus.Bus, cfg CheckerConfig) *Scheduler {
-	return &Scheduler{
+	sched := &Scheduler{
 		store:      s,
 		bus:        b,
 		cfg:        cfg,
-		monitors:   make(map[string]*monitorRunner),
 		lastStatus: make(map[string]domain.CheckStatus),
 	}
+	sched.ticker = ticking.NewScheduler(ticking.SchedulerConfig{
+		DB:       s,
+		Dispatch: sched,
+	})
+	return sched
 }
 
-// Start loads all enabled monitors, subscribes the check worker via a queue
-// group, and launches per-monitor tickers.
 func (s *Scheduler) Start(ctx context.Context) error {
-	s.monMu.Lock()
+	statusProvider, ok := s.store.(store.MonitorStatusProvider)
+	if !ok {
+		return errors.New("store does not provide monitor status")
+	}
+	persister := checkpersist.New(statusProvider.MonitorStatus(), s.store.Checks(), checkpersist.SingleSourceEvaluator{}, s.sink)
+
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	s.ctx, s.cancel = context.WithCancel(ctx)
-	s.monMu.Unlock()
+	s.persister = persister
+	s.bw = newBatchWriter(persister, s.cfg)
 
-	// Async batch writer: decouples DB write latency from check execution.
-	s.bw = newBatchWriter(s.store.Checks(), s.cfg)
-
-	// Worker pool: fan-out check execution across workers goroutines so
-	// thousands of monitors don't serialise through a single callback.
-	// Two channels implement priority scheduling: short-interval monitors
-	// (≤ priorityThreshold) are dispatched to priorityCh and always
-	// dequeued before regular checks.
 	workers := s.cfg.workers()
 	chanSize := s.cfg.channelSize()
-	s.priorityCh = make(chan checkDueMsg, chanSize/2)
-	s.checkCh = make(chan checkDueMsg, chanSize)
+	s.priorityCh = make(chan dueCheck, chanSize/2)
+	s.checkCh = make(chan dueCheck, chanSize)
 	for range workers {
 		s.wg.Add(1)
 		go s.checkWorker()
 	}
 
-	// Subscribe the check-execution worker. QueueSubscribe ensures that across
-	// all scheduler instances only one worker handles each check.due message.
-	// The callback dispatches to the worker pool via checkCh.
-	if err := s.bus.QueueSubscribe(subjectCheckDue, queueCheckers, s.dispatchCheckDue); err != nil {
-		return fmt.Errorf("subscribe check.due: %w", err)
-	}
+	s.tickerRun = make(chan struct{})
+	go func(runCtx context.Context, done chan struct{}) {
+		defer close(done)
+		_ = s.ticker.Run(runCtx)
+	}(s.ctx, s.tickerRun)
 
-	monitors, err := s.store.Monitors().ListAllEnabled(ctx)
-	if err != nil {
-		return fmt.Errorf("load monitors: %w", err)
-	}
-
-	s.monMu.Lock()
-	for _, m := range monitors {
-		s.addMonitorLocked(m)
-	}
-	s.monMu.Unlock()
 	slog.Info("scheduler started",
-		"monitors", len(monitors),
 		"workers", workers,
 		"channel_size", chanSize,
 		"priority_threshold_sec", s.cfg.priorityThreshold(),
 	)
-
-	// Periodic resync from DB to pick up new/changed/deleted monitors.
-	go func() {
-		ticker := time.NewTicker(1 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-ticker.C:
-				s.resyncFromDB(s.ctx)
-			}
-		}
-	}()
-
-
 	return nil
 }
 
-// LoadOrgMonitors loads and starts all enabled monitors for a specific org.
-func (s *Scheduler) LoadOrgMonitors(ctx context.Context, orgID string) error {
-	enabled := true
-	monitors, err := s.store.Monitors().ListByOrg(ctx, orgID, store.MonitorFilter{
-		Enabled: &enabled,
-		ListParams: store.ListParams{
-			Limit: 10000,
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	s.monMu.Lock()
-	defer s.monMu.Unlock()
-	for _, m := range monitors {
-		s.addMonitorLocked(m)
-	}
-	return nil
-}
-
-// Stop cancels all runners and waits for them to finish.
 func (s *Scheduler) Stop() {
-	s.monMu.Lock()
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-	for id, runner := range s.monitors {
-		runner.cancel()
-		<-runner.done
-		delete(s.monitors, id)
+	if s.tickerRun != nil {
+		<-s.tickerRun
 	}
-	s.monMu.Unlock()
-
-	// Drain worker pool, then flush remaining check results.
 	if s.priorityCh != nil {
 		close(s.priorityCh)
 	}
@@ -265,157 +198,68 @@ func (s *Scheduler) Stop() {
 	}
 }
 
-func (s *Scheduler) resyncFromDB(ctx context.Context) {
-	monitors, err := s.store.Monitors().ListAllEnabled(ctx)
-	if err != nil {
-		slog.Error("scheduler: resync failed", "error", err)
-		return
-	}
+func (s *Scheduler) ScheduledMonitors() int {
+	return s.ticker.Len()
+}
 
-	s.monMu.Lock()
-	defer s.monMu.Unlock()
-
-	// Track which monitors are still enabled in DB.
-	active := make(map[string]bool, len(monitors))
-
-	for _, m := range monitors {
-		active[m.ID] = true
-		if runner, ok := s.monitors[m.ID]; ok {
-			// Existing monitor  - update if config changed.
-			if runner.monitor.IntervalSeconds != m.IntervalSeconds ||
-				runner.monitor.TimeoutSeconds != m.TimeoutSeconds {
-				s.stopRunnerLocked(m.ID)
-				s.addMonitorLocked(m)
-			}
-		} else {
-			// New monitor  - start tracking it.
-			s.addMonitorLocked(m)
-		}
-	}
-
-	// Remove monitors that are no longer enabled or were deleted.
-	for id := range s.monitors {
-		if !active[id] {
-			s.stopRunnerLocked(id)
-		}
-	}
+func (s *Scheduler) Skipped() uint64 {
+	return s.ticker.Skipped()
 }
 
 // AddMonitor starts checking a monitor on its interval.
 func (s *Scheduler) AddMonitor(m *domain.Monitor) {
-	s.monMu.Lock()
-	defer s.monMu.Unlock()
-	s.addMonitorLocked(m)
-}
-
-func (s *Scheduler) stopRunnerLocked(id string) {
-	if existing, ok := s.monitors[id]; ok {
-		existing.cancel()
-		<-existing.done
-		delete(s.monitors, id)
-	}
-}
-
-func (s *Scheduler) addMonitorLocked(m *domain.Monitor) {
-	s.stopRunnerLocked(m.ID)
-
-	if !m.Enabled {
-		return
-	}
-
-	interval := time.Duration(m.IntervalSeconds) * time.Second
-	if interval < time.Second {
-		interval = time.Second
-	}
-
-	runnerCtx, runnerCancel := context.WithCancel(s.ctx)
-
-	runner := &monitorRunner{
-		monitor: *m,
-		ticker:  time.NewTicker(interval),
-		cancel:  runnerCancel,
-		done:    make(chan struct{}),
-	}
-
-	s.monitors[m.ID] = runner
-	go s.runTicker(runnerCtx, runner)
-}
-
-// RemoveMonitor stops checking a monitor.
-func (s *Scheduler) RemoveMonitor(id string) {
-	s.monMu.Lock()
-	defer s.monMu.Unlock()
-	s.stopRunnerLocked(id)
+	s.ticker.Upsert(m)
 }
 
 // UpdateMonitor replaces a running monitor with updated configuration.
 func (s *Scheduler) UpdateMonitor(m *domain.Monitor) {
-	s.monMu.Lock()
-	defer s.monMu.Unlock()
-	s.addMonitorLocked(m)
+	s.ticker.Upsert(m)
 }
 
-// runTicker fires check.due messages on each tick. The first tick is jittered
-// by a random fraction of the interval to spread load across time and avoid a
-// thundering herd when all tickers start simultaneously.
-func (s *Scheduler) runTicker(ctx context.Context, runner *monitorRunner) {
-	defer close(runner.done)
-	defer runner.ticker.Stop()
-
-	// Jitter the first tick: sleep for a random duration in [0, interval).
-	interval := time.Duration(runner.monitor.IntervalSeconds) * time.Second
-	jitter := time.Duration(rand.Int64N(int64(interval)))
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(jitter):
-	}
-
-	// Fire the first check immediately after the jitter.
-	msg := checkDueMsg{MonitorID: runner.monitor.ID}
-	data, _ := json.Marshal(msg)
-	if err := s.bus.Publish(ctx, subjectCheckDue, data); err != nil {
-		slog.Error("failed to publish check.due", "monitor_id", runner.monitor.ID, "error", err)
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-runner.ticker.C:
-			msg := checkDueMsg{MonitorID: runner.monitor.ID}
-			data, _ := json.Marshal(msg)
-			if err := s.bus.Publish(ctx, subjectCheckDue, data); err != nil {
-				slog.Error("failed to publish check.due", "monitor_id", runner.monitor.ID, "error", err)
-			}
-		}
+// RemoveMonitor stops checking a monitor.
+func (s *Scheduler) RemoveMonitor(id string) {
+	s.ticker.Remove(id)
+	s.lifeMu.Lock()
+	persister := s.persister
+	s.lifeMu.Unlock()
+	if persister != nil {
+		persister.Forget(id)
 	}
 }
 
-// dispatchCheckDue is the thin QueueSubscribe callback. It deserialises the
-// message and routes it to either the priority or regular channel based on
-// the monitor's interval. If the target channel is full the message is
-// dropped (the next tick will retry).
-func (s *Scheduler) dispatchCheckDue(_ context.Context, _ string, data []byte) error {
-	var msg checkDueMsg
-	if err := json.Unmarshal(data, &msg); err != nil {
-		return err
+func (s *Scheduler) ReloadMonitor(ctx context.Context, id string) {
+	if m := s.loadMonitor(ctx, id); m != nil {
+		s.ticker.Upsert(m)
 	}
+}
 
-	// Determine target channel based on monitor interval.
+func (s *Scheduler) CreateMonitor(ctx context.Context, id string) {
+	if m := s.loadMonitor(ctx, id); m != nil {
+		s.ticker.UpsertCreated(m)
+	}
+}
+
+func (s *Scheduler) loadMonitor(ctx context.Context, id string) *domain.Monitor {
+	m, err := s.store.Monitors().GetByID(ctx, id)
+	if err != nil {
+		slog.Warn("scheduler: reload monitor", "monitor_id", id, "error", err)
+		return nil
+	}
+	return m
+}
+
+func (s *Scheduler) Dispatch(_ context.Context, e *ticking.Entry, _ time.Time) bool {
 	ch := s.checkCh
-	s.monMu.RLock()
-	if runner, ok := s.monitors[msg.MonitorID]; ok && runner.monitor.IntervalSeconds <= s.cfg.priorityThreshold() {
+	if e.Monitor.IntervalSeconds <= s.cfg.priorityThreshold() {
 		ch = s.priorityCh
 	}
-	s.monMu.RUnlock()
-
 	select {
-	case ch <- msg:
+	case ch <- dueCheck{entry: e}:
+		return true
 	default:
-		slog.Warn("check worker pool full, dropping check", "monitor_id", msg.MonitorID)
+		slog.Warn("check worker pool full, skipping check", "monitor_id", e.Monitor.ID)
+		return false
 	}
-	return nil
 }
 
 // checkWorker reads from both priority and regular channels, always
@@ -425,11 +269,9 @@ func (s *Scheduler) dispatchCheckDue(_ context.Context, _ string, data []byte) e
 func (s *Scheduler) checkWorker() {
 	defer s.wg.Done()
 	for {
-		// Always drain the priority channel first.
 		select {
 		case msg, ok := <-s.priorityCh:
 			if !ok {
-				// Priority channel closed  - drain remaining regular work.
 				for msg := range s.checkCh {
 					s.runCheck(msg)
 				}
@@ -440,7 +282,6 @@ func (s *Scheduler) checkWorker() {
 		default:
 		}
 
-		// No priority work  - wait on either channel.
 		select {
 		case msg, ok := <-s.priorityCh:
 			if !ok {
@@ -452,7 +293,6 @@ func (s *Scheduler) checkWorker() {
 			s.runCheck(msg)
 		case msg, ok := <-s.checkCh:
 			if !ok {
-				// Regular channel closed  - drain remaining priority work.
 				for msg := range s.priorityCh {
 					s.runCheck(msg)
 				}
@@ -463,24 +303,11 @@ func (s *Scheduler) checkWorker() {
 	}
 }
 
-func (s *Scheduler) runCheck(msg checkDueMsg) {
-	s.monMu.RLock()
-	runner, ok := s.monitors[msg.MonitorID]
-	s.monMu.RUnlock()
-
-	if !ok {
-		m, err := s.store.Monitors().GetByID(s.ctx, msg.MonitorID)
-		if err != nil || !m.Enabled {
-			return
-		}
-		s.executeCheck(s.ctx, m)
-		return
-	}
-
-	s.executeCheck(s.ctx, &runner.monitor)
+func (s *Scheduler) runCheck(msg dueCheck) {
+	s.executeCheck(s.ctx, msg.entry.Monitor, msg.entry.MatchRules)
 }
 
-func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
+func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor, rules []domain.MonitorMatchRule) {
 	// Heartbeat monitors don't perform active checks  - they receive pings
 	// via the API. The scheduler only enforces the grace period.
 	if m.Type == domain.MonitorHeartbeat {
@@ -494,11 +321,7 @@ func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
 		return
 	}
 
-	timeout := time.Duration(m.TimeoutSeconds) * time.Second
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	checkCtx, cancel := context.WithTimeout(ctx, CheckTimeout(m.TimeoutSeconds))
 	defer cancel()
 
 	result, err := chk.Check(checkCtx, m.Config)
@@ -521,22 +344,12 @@ func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
 		}
 	}
 
-	// Evaluate match rules: load from store and apply first-match-wins logic.
 	var matchedStateID string
-	if result.StatusCode > 0 {
-		if mrp, ok := s.store.(store.MonitorMatchRuleProvider); ok {
-			rules, err := mrp.MonitorMatchRules().ListByMonitor(ctx, m.ID)
-			if err == nil && len(rules) > 0 {
-				domainRules := make([]domain.MonitorMatchRule, len(rules))
-				for i, r := range rules {
-					domainRules[i] = *r
-				}
-				stateID, healthClass := EvaluateMatchRules(domainRules, result.StatusCode, result.ResponseBody, result.ResponseHeaders)
-				if stateID != "" {
-					matchedStateID = stateID
-					result.Status = HealthClassToStatus(healthClass)
-				}
-			}
+	if result.StatusCode > 0 && len(rules) > 0 {
+		stateID, healthClass := EvaluateMatchRules(rules, result.StatusCode, result.ResponseBody, result.ResponseHeaders)
+		if stateID != "" {
+			matchedStateID = stateID
+			result.Status = HealthClassToStatus(healthClass)
 		}
 	}
 
@@ -547,8 +360,8 @@ func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
 	}
 
 	now := time.Now().UTC()
-	check := &domain.MonitorCheck{
-		ID:             uuid.New().String(),
+	check := domain.MonitorCheck{
+		ID:             domain.CheckID(m.ID, now),
 		MonitorID:      m.ID,
 		Status:         result.Status,
 		LatencyMS:      result.LatencyMS,
@@ -560,11 +373,8 @@ func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
 		MatchedStateID: matchedStateID,
 	}
 
-	// Capture the check ID before Enqueue: once enqueued, the pointer may
-	// be released by the batch writer and its fields are no longer safe
-	// to read from here.
 	checkID := check.ID
-	s.bw.Enqueue(check)
+	s.bw.Enqueue(checkpersist.Result{Check: check, OrgID: m.OrgID, Type: m.Type})
 	s.recordOrgCheck(ctx, m, result.Status, result.LatencyMS)
 
 	// Detect state transitions and publish events. Lazily seed the
@@ -577,8 +387,8 @@ func (s *Scheduler) executeCheck(ctx context.Context, m *domain.Monitor) {
 		// DB lookup outside the lock to avoid serialising 4K+ first-checks.
 		// No prior check leaves prevStatus empty, which AlertTransition
 		// treats as a fresh monitor: a first check that is down alerts.
-		if latest, err := s.store.Checks().GetLatest(ctx, m.ID); err == nil && latest != nil {
-			prevStatus = latest.Status
+		if current, err := store.CurrentStatus(ctx, s.store, m.ID); err == nil && current != nil {
+			prevStatus = current.Status
 		}
 	}
 
@@ -704,8 +514,8 @@ func (s *Scheduler) executeHeartbeatCheck(ctx context.Context, m *domain.Monitor
 	prevStatus, seeded := s.lastStatus[m.ID]
 	s.statusMu.Unlock()
 	if !seeded {
-		if latestAny, err := s.store.Checks().GetLatest(ctx, m.ID); err == nil && latestAny != nil {
-			prevStatus = latestAny.Status
+		if current, err := store.CurrentStatus(ctx, s.store, m.ID); err == nil && current != nil {
+			prevStatus = current.Status
 		} else {
 			prevStatus = result.Status // avoids a spurious first-tick transition
 		}
@@ -723,18 +533,15 @@ func (s *Scheduler) executeHeartbeatCheck(ctx context.Context, m *domain.Monitor
 		return
 	}
 
-	check := &domain.MonitorCheck{
-		ID:        uuid.New().String(),
+	check := domain.MonitorCheck{
+		ID:        domain.CheckID(m.ID, now),
 		MonitorID: m.ID,
 		Status:    result.Status,
 		Error:     result.Error,
 		CheckedAt: now,
 	}
-	// Capture the check ID before Enqueue: once enqueued, the pointer may
-	// be released by the batch writer and its fields are no longer safe
-	// to read from here.
 	checkID := check.ID
-	s.bw.Enqueue(check)
+	s.bw.Enqueue(checkpersist.Result{Check: check, OrgID: m.OrgID, Type: m.Type})
 
 	if result.Status == domain.StatusDown && prevStatus == domain.StatusUp {
 		s.publishAlertEvent(ctx, "alert.trigger", *m, result, now)

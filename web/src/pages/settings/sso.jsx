@@ -413,7 +413,7 @@ function ConnectionDomains({ connection, onChange }) {
       if (onChange) onChange();
       setStatus(`${d.domain} is verified. People with an @${d.domain} email can now sign in with SSO.`);
     } catch (err) {
-      // The row error has role=alert, so do not also put it in the status region.
+      // The row error has role=alert, so do not also put it in the status area.
       setRowError(d.id, errorText(err, 'Could not check DNS. Try again in a moment.'));
       setStatus('');
     }

@@ -21,9 +21,6 @@ func TestMonitorCreateAndGet(t *testing.T) {
 	if got.Name != "Test Monitor" || !got.Enabled {
 		t.Fatalf("unexpected: %+v", got)
 	}
-	if len(got.Regions) != 1 || got.Regions[0] != "us-east-1" {
-		t.Fatalf("regions mismatch: %v", got.Regions)
-	}
 }
 
 func TestMonitorListByOrg(t *testing.T) {

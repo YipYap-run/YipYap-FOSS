@@ -19,6 +19,7 @@ import (
 	"github.com/YipYap-run/YipYap-FOSS/internal/api/middleware"
 	"github.com/YipYap-run/YipYap-FOSS/internal/auth"
 	"github.com/YipYap-run/YipYap-FOSS/internal/bus"
+	"github.com/YipYap-run/YipYap-FOSS/internal/checkpersist"
 	"github.com/YipYap-run/YipYap-FOSS/internal/contactmethod"
 	"github.com/YipYap-run/YipYap-FOSS/internal/crypto"
 	"github.com/YipYap-run/YipYap-FOSS/internal/mailer"
@@ -41,6 +42,8 @@ type ServerOptions struct {
 	TestSender          handlers.TestSender
 	RequestLatencyMS    metric.Float64Histogram
 	OnMonitorChange     func(kind handlers.MonitorChangeKind, monitorID string)
+	MonitorSummaries    handlers.MonitorSummaryNotifier
+	StatusSink          checkpersist.TransitionSink
 	RegistrationEnabled bool
 	Envelope            *crypto.Envelope
 	OpsToken            string
@@ -136,12 +139,19 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 	}
 	userH.SetInviteDelivery(inviteMailer, publicBaseURL)
 	userH.SetSessionStarter(authH.StartSession)
+	extensions := handlers.NewExtensions()
 	monitorH := handlers.NewMonitorHandler(s)
+	monitorH.SetExtensions(extensions)
+	monitorH.SetStatusSink(opt.StatusSink)
 	if opt.OnMonitorChange != nil {
 		monitorH.SetOnChange(opt.OnMonitorChange)
 	}
+	monitorLookupH := handlers.NewMonitorLookupHandler(s)
 	monitorGroupH := handlers.NewMonitorGroupHandler(s)
 	monitorStateH := handlers.NewMonitorStateHandler(s)
+	if opt.OnMonitorChange != nil {
+		monitorStateH.SetOnChange(opt.OnMonitorChange)
+	}
 	alertH := handlers.NewAlertHandler(s)
 	alertH.SetBus(msgBus)
 	if opt.Envelope != nil {
@@ -157,6 +167,7 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 	maintenanceH := handlers.NewMaintenanceHandler(s)
 	publicH := handlers.NewPublicHandler(s)
 	bulkImportH := handlers.NewBulkImportHandler(s, opt.Mailer != nil)
+	bulkImportH.SetExtensions(extensions)
 	if opt.OnMonitorChange != nil {
 		bulkImportH.SetOnChange(opt.OnMonitorChange)
 	}
@@ -185,7 +196,7 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 		r.With(
 			middleware.OptionalAuth(jwt, s.APIKeys(), opt.APIKeyHasher, s.Users()),
 			middleware.PromoExpiry(s),
-		).Get("/meta", handlers.MetaGet(opt.RegistrationEnabled, s, opt.TelegramBotUsername, billingClient != nil && billingWebhookSecret != ""))
+		).Get("/meta", handlers.MetaGet(opt.RegistrationEnabled, s, opt.TelegramBotUsername, billingClient != nil && billingWebhookSecret != "", extensions))
 
 		// Rate-limited public auth routes.
 		r.Group(func(r chi.Router) {
@@ -318,13 +329,16 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 				r.Use(middleware.RequireScope("monitors"))
 				r.Use(middleware.RequireWriterRole())
 				r.Get("/monitors", monitorH.List)
-				r.Post("/monitors", monitorH.Create)
+				r.Post("/monitors", handlers.NotifySummaryAfter(opt.MonitorSummaries, monitorH.Create))
 				r.Get("/monitors/check-stats", monitorH.CheckStats)
+				r.Get("/monitors/names", monitorLookupH.Names)
+				r.Get("/monitors/labels", monitorLookupH.Labels)
+				r.Get("/monitors/summary", monitorH.Summary)
 				r.Get("/monitors/{id}", monitorH.Get)
-				r.Patch("/monitors/{id}", monitorH.Update)
-				r.Delete("/monitors/{id}", monitorH.Delete)
-				r.Post("/monitors/{id}/pause", monitorH.Pause)
-				r.Post("/monitors/{id}/resume", monitorH.Resume)
+				r.Patch("/monitors/{id}", handlers.NotifySummaryWhenEnabledSent(opt.MonitorSummaries, monitorH.Update))
+				r.Delete("/monitors/{id}", handlers.NotifySummaryAfter(opt.MonitorSummaries, monitorH.Delete))
+				r.Post("/monitors/{id}/pause", handlers.NotifySummaryAfter(opt.MonitorSummaries, monitorH.Pause))
+				r.Post("/monitors/{id}/resume", handlers.NotifySummaryAfter(opt.MonitorSummaries, monitorH.Resume))
 				r.Post("/monitors/{id}/mute", monitorH.Mute)
 				r.Post("/monitors/{id}/unmute", monitorH.Unmute)
 				r.Get("/monitors/{id}/checks", monitorH.ListChecks)
@@ -338,7 +352,7 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 			// member can create one by one).
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.RequireRole("owner", "admin", "member"))
-				r.Post("/import", bulkImportH.Import)
+				r.Post("/import", handlers.NotifySummaryAfter(opt.MonitorSummaries, bulkImportH.Import))
 			})
 
 			registerEventingAdminRoutes(r, s)
@@ -417,7 +431,7 @@ func NewServer(s store.Store, jwt *auth.JWTIssuer, msgBus bus.Bus, wsHub *Hub, b
 		})
 
 		// Pro-only routes (teams, schedules, OIDC, API keys, billing).
-		registerProRoutes(r, s, jwt, authed, msgBus, billingClient, billingWebhookSecret, publicBaseURL, userH, opt.Envelope, opsAuth{Token: opt.OpsToken, ActorKey: opt.OpsActorKey}, root, opt.APIKeyHasher, opt.Mailer, opt.TestSender, opt.OTELExportSync)
+		registerProRoutes(r, s, jwt, authed, msgBus, billingClient, billingWebhookSecret, publicBaseURL, userH, opt.Envelope, opsAuth{Token: opt.OpsToken, ActorKey: opt.OpsActorKey}, root, opt.APIKeyHasher, opt.Mailer, opt.TestSender, opt.OTELExportSync, publicH.StatusPageCache(), extensions)
 	})
 
 	// JWKS endpoint, mounted before the SPA catch-all so that

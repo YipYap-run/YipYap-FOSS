@@ -24,13 +24,19 @@ type UserFilter struct {
 	IDs []string
 }
 
+const NoMonitorGroup = "none"
+
 // MonitorFilter extends ListParams with monitor-specific filters.
 type MonitorFilter struct {
 	ListParams
-	Type    string            `json:"type,omitempty"`
-	Status  string            `json:"status,omitempty"`
-	Labels  map[string]string `json:"labels,omitempty"`
-	Enabled *bool             `json:"enabled,omitempty"`
+	Type      string            `json:"type,omitempty"`
+	Status    string            `json:"status,omitempty"`
+	Labels    map[string]string `json:"labels,omitempty"`
+	Enabled   *bool             `json:"enabled,omitempty"`
+	Query     string            `json:"query,omitempty"`
+	GroupID   string            `json:"group_id,omitempty"`
+	ServiceID string            `json:"service_id,omitempty"`
+	Cursor    string            `json:"cursor,omitempty"`
 }
 
 // AlertFilter extends ListParams with alert-specific filters.
@@ -42,6 +48,7 @@ type AlertFilter struct {
 	Statuses  []string `json:"statuses,omitempty"`
 	Severity  string   `json:"severity,omitempty"`
 	MonitorID string   `json:"monitor_id,omitempty"`
+	Cursor    string   `json:"cursor,omitempty"`
 }
 
 // CheckFilter extends ListParams with time-range and status filters for checks.
@@ -110,6 +117,7 @@ type OrgStore interface {
 	GetBySlug(ctx context.Context, slug string) (*domain.Org, error)
 	Update(ctx context.Context, org *domain.Org) error
 	Delete(ctx context.Context, id string) error
+	ListPage(ctx context.Context, afterID string, limit int) ([]*domain.Org, error)
 }
 
 // UserStore manages user CRUD within an organization.
@@ -245,9 +253,16 @@ type MonitorStore interface {
 	Create(ctx context.Context, m *domain.Monitor) error
 	GetByID(ctx context.Context, id string) (*domain.Monitor, error)
 	ListByOrg(ctx context.Context, orgID string, filter MonitorFilter) ([]*domain.Monitor, error)
+	CountByOrg(ctx context.Context, orgID string) (total, enabled int, err error)
+	CountEnabledByStatus(ctx context.Context, orgID string) (map[domain.CheckStatus]int, error)
 	Update(ctx context.Context, m *domain.Monitor) error
+	RestoreIfUnchanged(ctx context.Context, previous, written *domain.Monitor) (bool, error)
 	Delete(ctx context.Context, id string) error
 	ListAllEnabled(ctx context.Context) ([]*domain.Monitor, error)
+	ListEnabledPage(ctx context.Context, afterID string, limit int) ([]*domain.Monitor, error)
+	ListChangedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]*domain.Monitor, error)
+	ListIDsByOrg(ctx context.Context, orgID, afterID string, limit int) ([]string, error)
+	ListIDsActiveBetween(ctx context.Context, afterID string, from, to time.Time, limit int) ([]string, error)
 	GetByIntegrationKey(ctx context.Context, key string) (*domain.Monitor, error)
 	GetNamesByIDs(ctx context.Context, orgID string, ids []string) (map[string]string, error)
 	SetLabels(ctx context.Context, monitorID string, labels map[string]string) error
@@ -256,11 +271,18 @@ type MonitorStore interface {
 	// keyed by monitor ID, in one query.
 	GetLabelsByMonitors(ctx context.Context, monitorIDs []string) (map[string]map[string]string, error)
 	DeleteLabel(ctx context.Context, monitorID, key string) error
+	ListDistinctLabels(ctx context.Context, orgID string, limit int) ([]MonitorLabel, error)
+}
+
+type MonitorLabel struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // CheckStore manages monitor checks and rollups.
 type CheckStore interface {
 	Create(ctx context.Context, check *domain.MonitorCheck) error
+	CreateBatch(ctx context.Context, checks []*domain.MonitorCheck) error
 	ListByMonitor(ctx context.Context, monitorID string, filter CheckFilter) ([]*domain.MonitorCheck, error)
 	GetLatest(ctx context.Context, monitorID string) (*domain.MonitorCheck, error)
 	// GetLatestByStatus returns the most recent check matching the given
@@ -284,19 +306,15 @@ type CheckStore interface {
 	// for (monitor_id, period, period_start) already exists. Used by the
 	// rollup aggregator, which may re-run a period.
 	UpsertRollup(ctx context.Context, rollup *domain.MonitorRollup) error
+	UpsertRollups(ctx context.Context, rollups []*domain.MonitorRollup) error
 	GetRollups(ctx context.Context, monitorID, period string) ([]*domain.MonitorRollup, error)
+	GetRollupsBatch(ctx context.Context, monitorIDs []string, period string) (map[string][]*domain.MonitorRollup, error)
 	CountByMonitor(ctx context.Context, monitorID string, filter CheckFilter) (int64, error)
-	// AggregateByOrg returns total check count, oldest check time, and newest
-	// check time across all monitors belonging to the given org.
-	AggregateByOrg(ctx context.Context, monitorIDs []string) (*CheckAggregate, error)
 	PruneBefore(ctx context.Context, monitorID string, before time.Time) (int64, error)
-}
-
-// CheckAggregate holds aggregate stats across monitors.
-type CheckAggregate struct {
-	TotalChecks int64      `json:"total_checks"`
-	Oldest      *time.Time `json:"oldest,omitempty"`
-	Newest      *time.Time `json:"newest,omitempty"`
+	DeleteOlderThanBatch(ctx context.Context, monitorIDs []string, cutoff time.Time) (int64, error)
+	AggregateRollups(ctx context.Context, monitorIDs []string, period string, start, end time.Time) ([]*domain.MonitorRollup, error)
+	RollupDaily(ctx context.Context, monitorIDs []string, day time.Time) ([]*domain.MonitorRollup, error)
+	OrgCheckStats(ctx context.Context, orgID string, since time.Time) (total int64, oldest, newest *time.Time, err error)
 }
 
 // AlertStore manages alerts, events, and escalation state.

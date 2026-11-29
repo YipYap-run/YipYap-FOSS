@@ -27,7 +27,7 @@ import './combobox.css';
      noun         singular word for counts, e.g. 'channel' */
 export function ChannelCombobox({
   id, labelId, options, value, onSelect, disabled, busy, required, invalid,
-  describedBy, placeholder, noun = 'channel',
+  describedBy, placeholder, noun = 'channel', onQuery,
 }) {
   const [query, setQuery] = useState(null);
   const [open, setOpen] = useState(false);
@@ -49,10 +49,15 @@ export function ChannelCombobox({
   // Closing on disable (for example while the list reloads).
   useEffect(() => { if (disabled) close(); }, [disabled]);
 
+  function changeQuery(next) {
+    setQuery(next);
+    if (onQuery) onQuery(next || '');
+  }
+
   function close() {
     setOpen(false);
     setActive(-1);
-    setQuery(null);
+    if (query !== null) changeQuery(null);
   }
 
   function choose(o) {
@@ -103,7 +108,7 @@ export function ChannelCombobox({
         setOpen(false);
         setActive(-1);
       } else {
-        setQuery(null);
+        changeQuery(null);
       }
       return;
     }
@@ -129,7 +134,7 @@ export function ChannelCombobox({
           aria-required={required ? 'true' : undefined}
           aria-invalid={invalid ? 'true' : undefined}
           aria-describedby={describedBy}
-          onInput={e => { setQuery(e.currentTarget.value); setOpen(true); setActive(-1); }}
+          onInput={e => { changeQuery(e.currentTarget.value); setOpen(true); setActive(-1); }}
           onClick={() => { if (!open && !disabled) openList(null); }}
           onKeyDown={onKeyDown}
           onBlur={close} />

@@ -18,6 +18,15 @@ type Msg struct {
 	// delay. Nil on buses without delayed redelivery; use NakDelay, which
 	// falls back to Nak.
 	NakWithDelay func(time.Duration) error
+	InProgress   func() error
+	NumDelivered uint64
+}
+
+func (m *Msg) Working() error {
+	if m == nil || m.InProgress == nil {
+		return nil
+	}
+	return m.InProgress()
 }
 
 // NakDelay negatively acknowledges the message with a redelivery delay when
@@ -55,6 +64,9 @@ type PullConfig struct {
 	// InactiveThreshold lets the server delete a durable consumer that has
 	// seen no pull requests for this long. Zero keeps it until deleted.
 	InactiveThreshold time.Duration
+	Concurrency       int
+	Stream            string
+	RetryCeiling      time.Duration
 }
 
 // DefaultPullConfig returns a PullConfig with sensible defaults, modified
@@ -90,6 +102,38 @@ func WithBatchSize(n int) PullOpt {
 	return func(c *PullConfig) {
 		c.BatchSize = n
 	}
+}
+
+func WithConcurrency(n int) PullOpt {
+	return func(c *PullConfig) {
+		c.Concurrency = n
+	}
+}
+
+func WithRetryCeiling(d time.Duration) PullOpt {
+	return func(c *PullConfig) {
+		c.RetryCeiling = d
+	}
+}
+
+func WithStream(name string) PullOpt {
+	return func(c *PullConfig) {
+		c.Stream = name
+	}
+}
+
+type BusHealth struct {
+	Connected   bool
+	LastFetchOK time.Time
+	FetchErrors uint64
+}
+
+type HealthReporter interface {
+	Health() BusHealth
+}
+
+type ConsumerFetchReporter interface {
+	ConsumerLastFetch(subject, consumer string) time.Time
 }
 
 // ConsumerStopper is implemented by buses whose pull consumers fetch in a

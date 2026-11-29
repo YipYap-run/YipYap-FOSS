@@ -149,9 +149,11 @@ type AlertChanged struct {
 	AlertID   string      `json:"alert_id"`
 	MonitorID string      `json:"monitor_id"`
 	Status    AlertStatus `json:"status"`
+	Alert     *Alert      `json:"alert,omitempty"`
 }
 
 // NewAlertChanged builds the AlertChanged payload for a.
 func NewAlertChanged(a *Alert) AlertChanged {
-	return AlertChanged{OrgID: a.OrgID, AlertID: a.ID, MonitorID: a.MonitorID, Status: a.Status}
+	snapshot := *a
+	return AlertChanged{OrgID: a.OrgID, AlertID: a.ID, MonitorID: a.MonitorID, Status: a.Status, Alert: &snapshot}
 }

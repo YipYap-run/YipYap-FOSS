@@ -25,7 +25,9 @@ type MonitorStateProvider interface {
 // MonitorMatchRuleStore manages match rules that map check conditions to states.
 type MonitorMatchRuleStore interface {
 	ListByMonitor(ctx context.Context, monitorID string) ([]*domain.MonitorMatchRule, error)
+	ListByMonitors(ctx context.Context, monitorIDs []string) (map[string][]domain.MonitorMatchRule, error)
 	ReplaceForMonitor(ctx context.Context, monitorID string, rules []*domain.MonitorMatchRule) error
+	MonitorIDsUsingState(ctx context.Context, stateID string) ([]string, error)
 }
 
 // MonitorMatchRuleProvider is implemented by concrete store types that support

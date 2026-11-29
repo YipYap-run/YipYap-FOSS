@@ -421,10 +421,10 @@ export function BillingTab() {
     setEmailSaving(false);
   }
 
-  // The live region stays mounted across states so screen readers announce
+  // The live area stays mounted across states so screen readers announce
   // each activation change.
-  const statusRegion = (
-    <div role="status" aria-live="polite" class="checkout-status-region">
+  const statusArea = (
+    <div role="status" aria-live="polite" class="checkout-status-area">
       <CheckoutStatus state={activation} onCheckAgain={checkAgain} checking={checking} checkNote={checkNote} doneText={activationDoneText(billing)} />
     </div>
   );
@@ -447,7 +447,7 @@ export function BillingTab() {
     return (
       <div>
         <ToastContainer toasts={toasts} />
-        {statusRegion}
+        {statusArea}
         <div class="card" id="promo" ref={promoCard} tabIndex={-1}>
           <div class="section-header">
             <h3>Promo plan</h3>
@@ -511,8 +511,8 @@ export function BillingTab() {
     );
   }
 
-  if (loading && !billing) return <div>{statusRegion}<LoadingPage /></div>;
-  if (!billing) return <div>{statusRegion}<ErrorMessage error={loadError || 'Failed to load billing'} onRetry={load} /></div>;
+  if (loading && !billing) return <div>{statusArea}<LoadingPage /></div>;
+  if (!billing) return <div>{statusArea}<ErrorMessage error={loadError || 'Failed to load billing'} onRetry={load} /></div>;
 
   const isFree = billing.plan === 'free';
   const staffManaged = isStaffManagedPlan(billing);
@@ -524,7 +524,7 @@ export function BillingTab() {
   return (
     <div>
       <ToastContainer toasts={toasts} />
-      {statusRegion}
+      {statusArea}
       {billing.status === 'past_due' && (
         <div class="payment-banner" role="alert" style="margin-bottom: 1rem; border-radius: var(--radius-sm);">
           Payment failed.{' '}
