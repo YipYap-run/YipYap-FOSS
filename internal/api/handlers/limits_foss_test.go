@@ -220,7 +220,7 @@ func TestFOSSMemberCap(t *testing.T) {
 func TestFOSSMetaExposesOperatorLimits(t *testing.T) {
 	withCaps(t, limits.Caps{MaxMonitors: 25, MinCheckIntervalSeconds: 30})
 	rec := httptest.NewRecorder()
-	MetaGet(false, nil, "", false)(rec, httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil))
+	MetaGet(false, nil, "", false, nil)(rec, httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil))
 	var body struct {
 		Edition        string      `json:"edition"`
 		OperatorLimits limits.Caps `json:"operator_limits"`

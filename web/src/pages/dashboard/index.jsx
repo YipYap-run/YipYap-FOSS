@@ -1,16 +1,22 @@
 import { useState, useEffect } from 'preact/hooks';
-import { get } from '../../api/client';
-import { useLiveRefresh } from '../../state/live';
+import { get, getWithHeaders } from '../../api/client';
+import { fetchMonitorPage, fetchMonitorSummary } from '../../api/monitors.mjs';
+import { useLiveRefresh, useLiveFrames } from '../../state/live';
+import { applyMonitorFrame, applySummaryFrame, applyAlertFrame, isAlertFrame, needsAlertRefetch } from '../../state/live-patch.mjs';
 import { PageHeader, Card, SeverityBadge, AlertStatusPill, LoadingPage, ErrorMessage, relativeTime } from '../../components/ui';
 import { countLabel } from '../alerts/list.jsx';
 
 // The dashboard asks for at most this many open alerts; a full page shows
 // as "200+" so the count does not read as exact.
 const OPEN_ALERT_CAP = 200;
+const DASHBOARD_MONITOR_LIMIT = 100;
+const OPEN_ALERT_STATUSES = new Set(['firing', 'acknowledged']);
 const STATUS_TEXT = { up: 'up', down: 'down', degraded: 'degraded', paused: 'paused', unknown: 'pending' };
 
 export function DashboardPage() {
   const [monitors, setMonitors] = useState([]);
+  const [moreMonitors, setMoreMonitors] = useState(false);
+  const [summary, setSummary] = useState(null);
   const [alerts, setAlerts] = useState([]);
   const [schedules, setSchedules] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -24,12 +30,15 @@ export function DashboardPage() {
       setError(null);
     }
     try {
-      const [m, a, s] = await Promise.all([
-        get('/monitors'),
+      const [m, counts, a, s] = await Promise.all([
+        fetchMonitorPage({ limit: DASHBOARD_MONITOR_LIMIT }, getWithHeaders),
+        fetchMonitorSummary(getWithHeaders).catch(() => null),
         get(`/alerts?status=firing&status=acknowledged&limit=${OPEN_ALERT_CAP}`),
         get('/schedules').catch(() => []),
       ]);
-      setMonitors(m.monitors || m || []);
+      setMonitors(m.monitors);
+      setMoreMonitors(!!m.nextCursor);
+      if (counts) setSummary(counts);
       setAlerts(a.alerts || a || []);
       setSchedules(s.schedules || s || []);
     } catch (err) {
@@ -41,19 +50,22 @@ export function DashboardPage() {
 
   useEffect(() => { load(); }, []);
 
-  // Every live frame (monitor down/up, alert opened, acked, resolved,
-  // escalated) can change the counts here, so any frame refreshes.
-  useLiveRefresh(() => load(true));
+  useLiveFrames((frame) => {
+    setMonitors(prev => applyMonitorFrame(prev, frame));
+    setSummary(prev => (prev ? applySummaryFrame(prev, frame) : prev));
+    if (isAlertFrame(frame)) setAlerts(prev => applyAlertFrame(prev, frame).filter(a => OPEN_ALERT_STATUSES.has(a.status)));
+  });
+
+  useLiveRefresh(() => load(true), { match: needsAlertRefetch });
 
   if (loading) return <LoadingPage />;
   if (error) return <ErrorMessage error={error} onRetry={() => load()} />;
 
-  const monitorsByStatus = groupBy(monitors, m => m.status || 'unknown');
-  const alertsBySeverity = groupBy(alerts, a => a.severity || 'info');
-  const upCount = (monitorsByStatus.up || []).length;
-  const downCount = (monitorsByStatus.down || []).length;
-  const degradedCount = (monitorsByStatus.degraded || []).length;
-  const pendingCount = (monitorsByStatus.unknown || []).length;
+  const counts = summary || countsFrom(monitors);
+  const upCount = counts.up;
+  const downCount = counts.down;
+  const degradedCount = counts.degraded;
+  const pendingCount = counts.unknown;
 
   return (
     <div class="dashboard">
@@ -99,6 +111,11 @@ export function DashboardPage() {
             ))}
             {monitors.length === 0 && <p class="text-muted">No monitors configured</p>}
           </div>
+          {moreMonitors && (
+            <a href="/monitors" class="alert-list-more">
+              {summary ? `View all ${summary.total} monitors` : 'View all monitors'}
+            </a>
+          )}
         </Card>
 
         <Card class="dashboard-section">
@@ -138,10 +155,11 @@ export function DashboardPage() {
   );
 }
 
-function groupBy(arr, fn) {
-  return arr.reduce((acc, item) => {
-    const key = fn(item);
-    (acc[key] = acc[key] || []).push(item);
-    return acc;
-  }, {});
+function countsFrom(monitors) {
+  const counts = { up: 0, down: 0, degraded: 0, unknown: 0 };
+  for (const m of monitors) {
+    const status = m.status || 'unknown';
+    if (status in counts) counts[status] += 1;
+  }
+  return counts;
 }

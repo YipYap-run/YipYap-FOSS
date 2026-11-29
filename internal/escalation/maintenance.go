@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
+	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 )
 
 // suppressingWindow returns the id of a maintenance window that suppresses
@@ -48,15 +49,12 @@ func (e *Engine) markSuppressed(ctx context.Context, alert *domain.Alert, state 
 	e.announce(ctx, alert)
 }
 
-// stillFailing reports whether the monitor's latest check is not up. With no
-// check on record the alert's own trigger is the latest evidence, so it
-// counts as failing.
 func (e *Engine) stillFailing(ctx context.Context, monitorID string) bool {
-	check, err := e.store.Checks().GetLatest(ctx, monitorID)
-	if err != nil || check == nil {
+	current, err := store.CurrentStatus(ctx, e.store, monitorID)
+	if err != nil || current == nil {
 		return true
 	}
-	return check.Status != domain.StatusUp
+	return current.Status != domain.StatusUp
 }
 
 // handleMaintenance runs before the escalation timer for each firing alert.

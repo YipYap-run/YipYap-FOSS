@@ -46,7 +46,7 @@ test('parseChannelServerError maps phone 400s to the number field', () => {
   assert.deepEqual(parseChannelServerError('telnyx_sms', 'phone number is required'), { field: 'to', message: 'Required' });
   assert.equal(parseChannelServerError('telnyx_voice', 'only US and Canada phone numbers (+1) are supported at this time').field, 'to');
   assert.equal(parseChannelServerError('twilio_sms', 'invalid config: expected {"to": "+1XXXXXXXXXX"}').field, 'to');
-  assert.equal(parseChannelServerError('twilio_sms', 'Twilio channels are retired. Create an SMS (Telnyx) channel instead.'), null);
+  assert.equal(parseChannelServerError('twilio_sms', 'Legacy SMS and voice channels are retired. Create an SMS or Voice Call channel instead.'), null);
 });
 
 test('parseChannelServerError maps URL 400s without echoing internals', () => {

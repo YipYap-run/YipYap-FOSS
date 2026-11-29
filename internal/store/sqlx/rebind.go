@@ -62,4 +62,6 @@ func (r RebindingQueryable) QueryRowContext(ctx context.Context, query string, a
 	return r.Q.QueryRowContext(ctx, Rebind(query), args...)
 }
 
+func (r RebindingQueryable) Unwrap() Queryable { return r.Q }
+
 var _ Queryable = RebindingQueryable{}

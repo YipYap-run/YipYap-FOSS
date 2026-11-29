@@ -18,6 +18,8 @@ type observedQueryable struct {
 	fn func(string)
 }
 
+func (o observedQueryable) Unwrap() queryable { return o.q }
+
 func (o observedQueryable) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	o.fn(query)
 	return o.q.ExecContext(ctx, query, args...)

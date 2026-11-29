@@ -105,6 +105,11 @@ const smokeOpsToken = "smoke-ops-token-do-not-use-in-prod"
 // registers an owner account, mints API keys and returns a ready-to-use rig.
 func newSmokeFixture(t *testing.T) *smokeFixture {
 	t.Helper()
+	return newSmokeFixtureWith(t, nil)
+}
+
+func newSmokeFixtureWith(t *testing.T, configure func(*api.ServerOptions)) *smokeFixture {
+	t.Helper()
 
 	s, err := sqlite.New(":memory:")
 	if err != nil {
@@ -118,11 +123,15 @@ func newSmokeFixture(t *testing.T) *smokeFixture {
 	hasher := auth.NewAPIKeyHasher([]byte("smoke-hasher-secret"))
 	jwt := auth.NewJWTIssuer([]byte("smoke-jwt-secret-key"), time.Hour)
 
-	handler := api.NewServer(s, jwt, bus.NewChannel(), nil, nil, "", "", api.ServerOptions{
+	opts := api.ServerOptions{
 		RegistrationEnabled: true,
 		APIKeyHasher:        hasher,
 		OpsToken:            smokeOpsToken,
-	})
+	}
+	if configure != nil {
+		configure(&opts)
+	}
+	handler := api.NewServer(s, jwt, bus.NewChannel(), nil, nil, "", "", opts)
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -570,6 +579,12 @@ func commonAuthedCases() []endpointCase {
 			wantStatuses: []int{http.StatusCreated, http.StatusBadRequest, http.StatusForbidden}},
 		{name: "monitors-check-stats", method: http.MethodGet, path: "/api/v1/monitors/check-stats", authMode: authSession,
 			wantStatuses: []int{http.StatusOK}},
+		{name: "monitors-names", method: http.MethodGet, path: "/api/v1/monitors/names?id=" + nonExistentULID, authMode: authSession,
+			wantStatuses: []int{http.StatusOK}},
+		{name: "monitors-labels", method: http.MethodGet, path: "/api/v1/monitors/labels", authMode: authSession,
+			wantStatuses: []int{http.StatusOK}},
+		{name: "monitors-list-repeated-label", method: http.MethodGet, path: "/api/v1/monitors?label=env:a&label=env:b", authMode: authSession,
+			wantStatuses: []int{http.StatusBadRequest}},
 		{name: "monitors-get", method: http.MethodGet, path: "/api/v1/monitors/" + nonExistentULID, authMode: authSession,
 			wantStatuses: []int{http.StatusOK, http.StatusNotFound}},
 		{name: "monitors-update", method: http.MethodPatch, path: "/api/v1/monitors/" + nonExistentULID, authMode: authSession,

@@ -80,6 +80,25 @@ func (s *MonitorGroupStore) Delete(ctx context.Context, id string) error {
 	return ExpectOneRow(res)
 }
 
+func (s *MonitorGroupStore) CountMonitors(ctx context.Context, orgID string) (map[string]int, error) {
+	rows, err := s.q.QueryContext(ctx,
+		`SELECT COALESCE(group_id, ''), COUNT(*) FROM monitors WHERE org_id = ? GROUP BY COALESCE(group_id, '')`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	counts := map[string]int{}
+	for rows.Next() {
+		var groupID string
+		var n int
+		if err := rows.Scan(&groupID, &n); err != nil {
+			return nil, err
+		}
+		counts[groupID] = n
+	}
+	return counts, rows.Err()
+}
+
 func scanMonitorGroup(r Scanner) (*domain.MonitorGroup, error) {
 	var g domain.MonitorGroup
 	var createdAt, updatedAt Time

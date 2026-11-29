@@ -25,13 +25,14 @@ type EngineMetrics interface {
 
 // AlertTriggerEvent is the payload from the checker on alert.trigger / alert.recover.
 type AlertTriggerEvent struct {
-	MonitorID   string             `json:"monitor_id"`
-	MonitorName string             `json:"monitor_name"`
-	Status      domain.CheckStatus `json:"status"`
-	LatencyMS   int                `json:"latency_ms"`
-	StatusCode  int                `json:"status_code,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	CheckedAt   time.Time          `json:"checked_at"`
+	MonitorID    string             `json:"monitor_id"`
+	MonitorName  string             `json:"monitor_name"`
+	Status       domain.CheckStatus `json:"status"`
+	LatencyMS    int                `json:"latency_ms"`
+	StatusCode   int                `json:"status_code,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	CheckedAt    time.Time          `json:"checked_at"`
+	TransitionAt time.Time          `json:"transition_at,omitzero"`
 	// AlertID, ResolvedBy and Channel are set on a recover sent from a chat
 	// button: only that alert is resolved, and the timeline names who did it.
 	AlertID    string `json:"alert_id,omitempty"`
@@ -179,6 +180,16 @@ func (e *Engine) handleTrigger(ctx context.Context, subject string, data []byte)
 		return err
 	}
 
+	stale, err := e.triggerIsStale(ctx, evt)
+	if err != nil {
+		slog.Error("escalation: get monitor status", "monitor_id", evt.MonitorID, "error", err)
+		return err
+	}
+	if stale {
+		slog.Info("escalation: dropping a trigger the monitor has since recovered from", "monitor_id", evt.MonitorID, "transition_at", evt.TransitionAt)
+		return nil
+	}
+
 	// Check if there's already an active alert for this monitor.
 	existing, err := e.store.Alerts().GetActiveByMonitor(ctx, evt.MonitorID)
 	if err != nil && !errors.Is(err, store.ErrAlertNotFound) {
@@ -285,6 +296,21 @@ func (e *Engine) handleTrigger(ctx context.Context, subject string, data []byte)
 	e.notifyStep(ctx, alert, monitor, &firstStep, state)
 
 	return nil
+}
+
+func (e *Engine) triggerIsStale(ctx context.Context, evt AlertTriggerEvent) (bool, error) {
+	statuses, ok := e.store.(store.MonitorStatusProvider)
+	if !ok || evt.TransitionAt.IsZero() {
+		return false, nil
+	}
+	current, err := statuses.MonitorStatus().Get(ctx, evt.MonitorID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return current.Status == domain.StatusUp && current.StatusSince.After(evt.TransitionAt), nil
 }
 
 func (e *Engine) handleRecover(ctx context.Context, subject string, data []byte) error {
@@ -448,6 +474,7 @@ func (e *Engine) broadcastAcked(ctx context.Context, alert *domain.Alert) {
 		AlertID:   alert.ID,
 		MonitorID: alert.MonitorID,
 		Status:    string(alert.Status),
+		Alert:     alert,
 	}
 	if m, err := e.store.Monitors().GetByID(ctx, alert.MonitorID); err == nil {
 		msg.MonitorName = m.Name

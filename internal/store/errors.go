@@ -19,3 +19,5 @@ var ErrNoChecks = errors.New("no checks found")
 // exists but is no longer in one of the expected statuses, for example a
 // stale tab acknowledging an alert that was already resolved (mon-10).
 var ErrAlertStateChanged = errors.New("alert status changed")
+
+var ErrNotFound = errors.New("not found")

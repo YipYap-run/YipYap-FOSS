@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
@@ -74,18 +73,13 @@ func (h *AlertHandler) writeStateConflict(ctx context.Context, w http.ResponseWr
 	jsonResponse(w, http.StatusConflict, body)
 }
 
-// failingCheck returns the monitor's latest check when it is down or
-// degraded, or nil when the monitor is up or has never been checked.
-func (h *AlertHandler) failingCheck(ctx context.Context, monitorID string) (*domain.MonitorCheck, error) {
-	c, err := h.store.Checks().GetLatest(ctx, monitorID)
-	if errors.Is(err, store.ErrNoChecks) {
-		return nil, nil
-	}
-	if err != nil {
+func (h *AlertHandler) failingCheck(ctx context.Context, monitorID string) (*domain.MonitorStatus, error) {
+	current, err := store.CurrentStatus(ctx, h.store, monitorID)
+	if err != nil || current == nil {
 		return nil, err
 	}
-	if c.Status == domain.StatusDown || c.Status == domain.StatusDegraded {
-		return c, nil
+	if current.Status == domain.StatusDown || current.Status == domain.StatusDegraded {
+		return current, nil
 	}
 	return nil, nil
 }
@@ -104,7 +98,7 @@ func (h *AlertHandler) allowResolveWhileDown(ctx context.Context, orgID string) 
 
 // writeMonitorDownConflict answers the 409 for a resolve blocked because
 // the monitor is still failing.
-func writeMonitorDownConflict(w http.ResponseWriter, alert *domain.Alert, check *domain.MonitorCheck) {
+func writeMonitorDownConflict(w http.ResponseWriter, alert *domain.Alert, check *domain.MonitorStatus) {
 	state := "down"
 	if check.Status == domain.StatusDegraded {
 		state = "degraded"

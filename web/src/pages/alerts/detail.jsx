@@ -28,7 +28,7 @@ export function AlertDetailPage({ id }) {
   const [actionDone, setActionDone] = useState('');
   // liveNote says when the alert changed status because of someone or
   // something else (another responder, the monitor recovering). It is a
-  // polite live region and only speaks on a status change, not on every
+  // polite live area and only speaks on a status change, not on every
   // background refresh.
   const [liveNote, setLiveNote] = useState('');
   const statusRef = useRef(null);
@@ -203,7 +203,7 @@ export function AlertDetailPage({ id }) {
       </div>
 
       <p class="sr-only" role="status">{actionDone}</p>
-      {/* Always rendered so screen readers have the live region before the
+      {/* Always rendered so screen readers have the live area before the
           text arrives; visible only while it has something to say. */}
       <p class={liveNote ? 'form-help' : 'sr-only'} role="status" style={liveNote ? 'margin: 0 0 1rem 0' : undefined}>{liveNote}</p>
 

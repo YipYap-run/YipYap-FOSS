@@ -41,7 +41,7 @@ func ForcePasswordChange(s store.Store) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			user, err := s.Users().GetByID(r.Context(), claims.UserID)
+			user, err := RequestUser(r.Context(), s, claims.UserID)
 			if err != nil {
 				writeError(w, http.StatusUnauthorized, "user not found")
 				return

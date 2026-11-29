@@ -5,34 +5,31 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 )
 
-// StartRetentionPruner runs a background goroutine that periodically prunes
-// check data older than 30 days (FOSS fixed retention).
-func StartRetentionPruner(ctx context.Context, s store.Store) {
+const fossRetentionDays = 30
+
+func retentionDays(*domain.Org) int {
+	return fossRetentionDays
+}
+
+func StartRetentionPruner(ctx context.Context, s store.Store, opts ...Option) {
+	if resolveOptions(opts).disabled {
+		return
+	}
 	go func() {
-		ticker := time.NewTicker(1 * time.Hour)
+		ticker := time.NewTicker(retentionPruneInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				pruneAllFOSS(ctx, s)
+				pruneAll(ctx, s)
 			}
 		}
 	}()
-	slog.Info("retention pruner started (foss)", "interval", "1h", "retention_days", 30)
-}
-
-func pruneAllFOSS(ctx context.Context, s store.Store) {
-	monitors, err := s.Monitors().ListAllEnabled(ctx)
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -30)
-	for _, m := range monitors {
-		_, _ = s.Checks().PruneBefore(ctx, m.ID, cutoff)
-	}
+	slog.Info("retention pruner started (foss)", "interval", retentionPruneInterval.String(), "retention_days", fossRetentionDays)
 }

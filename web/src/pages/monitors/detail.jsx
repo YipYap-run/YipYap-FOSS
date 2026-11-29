@@ -5,6 +5,9 @@ import { appMeta, currentUser } from '../../state/auth';
 import { canWrite } from '../../state/permissions.mjs';
 import { ViewOnlyNote } from '../../components/view-only-note';
 import { safeHref } from '../../utils/url';
+import { useLiveFrames, useLiveRefresh, useMonitorWatch } from '../../state/live';
+import { patchMonitorRow, applyCheckFrame } from '../../state/live-patch.mjs';
+import { MonitorSourceBadges } from '../../edition/check-sources-ui';
 import 'uplot/dist/uPlot.min.css';
 
 // renderCheckMetric returns the right-hand summary cell for a check row.
@@ -151,6 +154,35 @@ export function MonitorDetailPage({ id }) {
 
   useEffect(() => { load(); }, [id]);
 
+  const checksViewRef = useRef(null);
+  checksViewRef.current = { page: checksPage, status: checksStatus, range: checksRange };
+  const checksRef = useRef(checks);
+  checksRef.current = checks;
+
+  useMonitorWatch(id);
+
+  useLiveFrames((frame) => {
+    if (frame.monitor_id !== id) return;
+    if (frame.type === 'monitor') {
+      setMonitor(prev => patchMonitorRow(prev, frame));
+      return;
+    }
+    const view = checksViewRef.current;
+    if (frame.type !== 'check' || view.page !== 0) return;
+    const next = applyCheckFrame(checksRef.current, frame, { monitorId: id, status: view.status, limit: PAGE_SIZE });
+    if (next === checksRef.current) return;
+    checksRef.current = next;
+    setChecks(next);
+    setChecksTotal(total => total + 1);
+  });
+
+  useLiveRefresh(async () => {
+    const view = checksViewRef.current;
+    const m = await get(`/monitors/${id}`);
+    setMonitor(m);
+    await loadChecks(view.page, view.range, view.status);
+  });
+
 
   // Latency chart with uPlot (lazy loaded).
   useEffect(() => {
@@ -289,6 +321,7 @@ export function MonitorDetailPage({ id }) {
         )}
       />
       <ViewOnlyNote />
+      <MonitorSourceBadges monitor={monitor} />
 
       {actionError && (
         <div class="form-error" role="alert">{actionError}</div>

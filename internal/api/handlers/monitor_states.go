@@ -1,21 +1,24 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	"github.com/YipYap-run/YipYap-FOSS/internal/api/middleware"
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 // MonitorStateHandler handles custom monitor state and match rule endpoints.
 type MonitorStateHandler struct {
-	store store.Store
+	store    store.Store
+	onChange func(kind MonitorChangeKind, monitorID string)
 }
 
 // NewMonitorStateHandler creates a new MonitorStateHandler.
@@ -26,6 +29,10 @@ func NewMonitorStateHandler(s store.Store) *MonitorStateHandler {
 // ---------------------------------------------------------------------------
 // Monitor States
 // ---------------------------------------------------------------------------
+
+func (h *MonitorStateHandler) SetOnChange(fn func(kind MonitorChangeKind, monitorID string)) {
+	h.onChange = fn
+}
 
 func (h *MonitorStateHandler) stateStore() store.MonitorStateStore {
 	if p, ok := h.store.(store.MonitorStateProvider); ok {
@@ -187,11 +194,31 @@ func (h *MonitorStateHandler) Update(w http.ResponseWriter, r *http.Request) {
 		existing.Position = *req.Position
 	}
 
+	users := h.monitorsUsingState(r.Context(), id)
 	if err := ss.Update(r.Context(), existing); err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to update monitor state")
 		return
 	}
+	h.announceChanged(users)
 	jsonResponse(w, http.StatusOK, existing)
+}
+
+func (h *MonitorStateHandler) monitorsUsingState(ctx context.Context, stateID string) []string {
+	rs := h.ruleStore()
+	if h.onChange == nil || rs == nil {
+		return nil
+	}
+	ids, err := rs.MonitorIDsUsingState(ctx, stateID)
+	if err != nil {
+		slog.Warn("list monitors using a monitor state, they reload on the next poll", "state_id", stateID, "error", err)
+	}
+	return ids
+}
+
+func (h *MonitorStateHandler) announceChanged(monitorIDs []string) {
+	for _, id := range monitorIDs {
+		h.onChange(MonitorUpdated, id)
+	}
 }
 
 // Delete removes a custom monitor state.
@@ -218,10 +245,12 @@ func (h *MonitorStateHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	users := h.monitorsUsingState(r.Context(), id)
 	if err := ss.Delete(r.Context(), id); err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to delete monitor state")
 		return
 	}
+	h.announceChanged(users)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -316,6 +345,9 @@ func (h *MonitorStateHandler) ReplaceRules(w http.ResponseWriter, r *http.Reques
 	if err := rs.ReplaceForMonitor(r.Context(), monitorID, rules); err != nil {
 		errorResponse(w, http.StatusInternalServerError, "failed to replace match rules")
 		return
+	}
+	if h.onChange != nil {
+		h.onChange(MonitorUpdated, monitorID)
 	}
 
 	// Return the saved rules with joins.

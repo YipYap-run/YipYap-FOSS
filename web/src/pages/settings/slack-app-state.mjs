@@ -18,7 +18,7 @@
 export const STATUS_PARAM = 'slack';
 
 /* One message per callback status. tone picks the colors and the live
-   region: success and info are polite, error interrupts. */
+   area: success and info are polite, error interrupts. */
 const STATUS_MESSAGES = {
   installed: {
     tone: 'success',

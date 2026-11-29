@@ -2,18 +2,29 @@ package handlers
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 	"github.com/YipYap-run/YipYap-FOSS/internal/store"
 )
 
 type PublicHandler struct {
-	store store.Store
+	store       store.Store
+	statusPages *StatusPageCache
 }
 
 func NewPublicHandler(s store.Store) *PublicHandler {
-	return &PublicHandler{store: s}
+	return &PublicHandler{store: s, statusPages: NewStatusPageCache(StatusPageCacheTTL, time.Now)}
+}
+
+func (h *PublicHandler) UseStatusPageCache(c *StatusPageCache) {
+	h.statusPages = c
+}
+
+func (h *PublicHandler) StatusPageCache() *StatusPageCache {
+	return h.statusPages
 }
 
 // MonitorStatus returns a single monitor's status from the public status page.
@@ -39,11 +50,11 @@ func (h *PublicHandler) MonitorStatus(w http.ResponseWriter, r *http.Request) {
 		"status": "unknown",
 	}
 
-	latest, err := h.store.Checks().GetLatest(r.Context(), m.ID)
-	if err == nil {
-		result["status"] = string(latest.Status)
-		result["latency_ms"] = latest.LatencyMS
-		result["checked_at"] = latest.CheckedAt
+	current, err := store.CurrentStatus(r.Context(), h.store, m.ID)
+	if err == nil && current != nil {
+		result["status"] = string(current.Status)
+		result["latency_ms"] = current.LatencyMS
+		result["checked_at"] = current.LastCheckedAt
 	}
 
 	jsonResponse(w, http.StatusOK, result)

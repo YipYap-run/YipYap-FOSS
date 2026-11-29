@@ -22,9 +22,10 @@ type queryable = sqlx.Queryable
 
 // SQLiteStore implements store.Store using SQLite via modernc.org/sqlite.
 type SQLiteStore struct {
-	db     *sql.DB
-	q      queryable // either db or a tx
-	memory bool      // opened with dsn ":memory:"
+	db      *sql.DB
+	q       queryable // either db or a tx
+	memory  bool      // opened with dsn ":memory:"
+	history store.CheckStore
 }
 
 // New opens a SQLite database at dsn and configures it for WAL mode,
@@ -95,7 +96,7 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 // Tx executes fn within a database transaction.
 func (s *SQLiteStore) Tx(ctx context.Context, fn func(store.Store) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := sqlx.BeginTx(ctx, s.db)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -109,6 +110,19 @@ func (s *SQLiteStore) Tx(ctx context.Context, fn func(store.Store) error) error 
 	return tx.Commit()
 }
 
+func (s *SQLiteStore) Checks() store.CheckStore {
+	if s.history != nil {
+		return s.history
+	}
+	return sqlx.NewCheckStore(s.q, s.db, false, dialect)
+}
+
+func (s *SQLiteStore) AttachCheckHistory(history store.CheckStore) store.Store {
+	attached := *s
+	attached.history = history
+	return &attached
+}
+
 // Close closes the underlying database.
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
@@ -116,31 +130,56 @@ func (s *SQLiteStore) Close() error {
 
 // Sub-store accessors.
 
-func (s *SQLiteStore) Orgs() store.OrgStore                           { return sqlx.NewOrgStore(s.q, dialect) }
-func (s *SQLiteStore) Users() store.UserStore                         { return sqlx.NewUserStore(s.q, dialect) }
-func (s *SQLiteStore) MonitorStates() store.MonitorStateStore          { return sqlx.NewMonitorStateStore(s.q, dialect) }
-func (s *SQLiteStore) MonitorMatchRules() store.MonitorMatchRuleStore  { return sqlx.NewMonitorMatchRuleStore(s.q, dialect) }
-func (s *SQLiteStore) OIDC() store.OIDCStore                          { return sqlx.NewOIDCStore(s.q, dialect) }
-func (s *SQLiteStore) Monitors() store.MonitorStore                   { return sqlx.NewMonitorStore(s.q, s.db, false, dialect) }
-func (s *SQLiteStore) Checks() store.CheckStore                       { return sqlx.NewCheckStore(s.q, s.db, false, dialect) }
-func (s *SQLiteStore) Alerts() store.AlertStore                       { return sqlx.NewAlertStore(s.q, dialect) }
-func (s *SQLiteStore) Teams() store.TeamStore                         { return sqlx.NewTeamStore(s.q, dialect) }
-func (s *SQLiteStore) MonitorGroups() store.MonitorGroupStore          { return sqlx.NewMonitorGroupStore(s.q, dialect) }
-func (s *SQLiteStore) Schedules() store.ScheduleStore                 { return sqlx.NewScheduleStore(s.q, dialect) }
-func (s *SQLiteStore) EscalationPolicies() store.EscalationPolicyStore { return sqlx.NewEscalationPolicyStore(s.q, dialect) }
-func (s *SQLiteStore) NotificationChannels() store.NotificationChannelStore { return sqlx.NewNotificationChannelStore(s.q, dialect) }
-func (s *SQLiteStore) MaintenanceWindows() store.MaintenanceWindowStore { return sqlx.NewMaintenanceWindowStore(s.q, dialect) }
-func (s *SQLiteStore) APIKeys() store.APIKeyStore                      { return sqlx.NewAPIKeyStore(s.q, dialect) }
-func (s *SQLiteStore) Dedup() store.DedupStore                         { return sqlx.NewDedupStore(s.q, dialect) }
-func (s *SQLiteStore) RateBudget() store.RateBudgetStore               { return sqlx.NewRateBudgetStore(s.q, dialect) }
-func (s *SQLiteStore) Usage() store.UsageStore               { return sqlx.NewUsageStore(s.q, dialect) }
-func (s *SQLiteStore) Invites() store.InviteStore           { return sqlx.NewInviteStore(s.q, dialect) }
-func (s *SQLiteStore) Promos() store.PromoStore             { return sqlx.NewPromoStore(s.q, dialect) }
-func (s *SQLiteStore) WebhookEvents() store.WebhookEventStore { return sqlx.NewWebhookEventStore(s.q, dialect) }
-func (s *SQLiteStore) Outbox() store.OutboxStore                       { return sqlx.NewOutboxStore(s.q, dialect) }
-func (s *SQLiteStore) Billing() store.BillingStore                     { return sqlx.NewBillingStore(s.q, dialect) }
-func (s *SQLiteStore) Stats() store.StatsStore                         { return nil }
-func (s *SQLiteStore) MFA() store.MFAStore                             { return sqlx.NewMFAStore(s.q, dialect) }
-func (s *SQLiteStore) OrgSettings() store.OrgSettingsStore              { return sqlx.NewOrgSettingsStore(s.q, dialect) }
-func (s *SQLiteStore) Sessions() store.SessionStore { return sqlx.NewSessionStore(s.q, dialect) }
-func (s *SQLiteStore) OIDCSigningKeys() store.OIDCSigningKeyStore        { return sqlx.NewOIDCSigningKeyStore(s.q, dialect) }
+func (s *SQLiteStore) Orgs() store.OrgStore   { return sqlx.NewOrgStore(s.q, dialect) }
+func (s *SQLiteStore) Users() store.UserStore { return sqlx.NewUserStore(s.q, dialect) }
+func (s *SQLiteStore) MonitorStates() store.MonitorStateStore {
+	return sqlx.NewMonitorStateStore(s.q, dialect)
+}
+func (s *SQLiteStore) MonitorMatchRules() store.MonitorMatchRuleStore {
+	return sqlx.NewMonitorMatchRuleStore(s.q, dialect)
+}
+func (s *SQLiteStore) OIDC() store.OIDCStore { return sqlx.NewOIDCStore(s.q, dialect) }
+func (s *SQLiteStore) Monitors() store.MonitorStore {
+	return sqlx.NewMonitorStore(s.q, s.db, false, dialect)
+}
+func (s *SQLiteStore) Alerts() store.AlertStore { return sqlx.NewAlertStore(s.q, dialect) }
+func (s *SQLiteStore) Teams() store.TeamStore   { return sqlx.NewTeamStore(s.q, dialect) }
+func (s *SQLiteStore) MonitorGroups() store.MonitorGroupStore {
+	return sqlx.NewMonitorGroupStore(s.q, dialect)
+}
+func (s *SQLiteStore) Schedules() store.ScheduleStore { return sqlx.NewScheduleStore(s.q, dialect) }
+func (s *SQLiteStore) EscalationPolicies() store.EscalationPolicyStore {
+	return sqlx.NewEscalationPolicyStore(s.q, dialect)
+}
+func (s *SQLiteStore) NotificationChannels() store.NotificationChannelStore {
+	return sqlx.NewNotificationChannelStore(s.q, dialect)
+}
+func (s *SQLiteStore) MaintenanceWindows() store.MaintenanceWindowStore {
+	return sqlx.NewMaintenanceWindowStore(s.q, dialect)
+}
+func (s *SQLiteStore) APIKeys() store.APIKeyStore { return sqlx.NewAPIKeyStore(s.q, dialect) }
+func (s *SQLiteStore) Dedup() store.DedupStore    { return sqlx.NewDedupStore(s.q, dialect) }
+func (s *SQLiteStore) RateBudget() store.RateBudgetStore {
+	return sqlx.NewRateBudgetStore(s.q, dialect)
+}
+func (s *SQLiteStore) Usage() store.UsageStore    { return sqlx.NewUsageStore(s.q, dialect) }
+func (s *SQLiteStore) Invites() store.InviteStore { return sqlx.NewInviteStore(s.q, dialect) }
+func (s *SQLiteStore) Promos() store.PromoStore   { return sqlx.NewPromoStore(s.q, dialect) }
+func (s *SQLiteStore) WebhookEvents() store.WebhookEventStore {
+	return sqlx.NewWebhookEventStore(s.q, dialect)
+}
+func (s *SQLiteStore) Outbox() store.OutboxStore   { return sqlx.NewOutboxStore(s.q, dialect) }
+func (s *SQLiteStore) Billing() store.BillingStore { return sqlx.NewBillingStore(s.q, dialect) }
+func (s *SQLiteStore) Stats() store.StatsStore     { return nil }
+func (s *SQLiteStore) MFA() store.MFAStore         { return sqlx.NewMFAStore(s.q, dialect) }
+func (s *SQLiteStore) OrgSettings() store.OrgSettingsStore {
+	return sqlx.NewOrgSettingsStore(s.q, dialect)
+}
+func (s *SQLiteStore) MonitorStatus() store.MonitorStatusStore {
+	return sqlx.NewMonitorStatusStore(s.q, dialect)
+}
+func (s *SQLiteStore) JobState() store.JobStateStore { return sqlx.NewJobStateStore(s.q, dialect) }
+func (s *SQLiteStore) Sessions() store.SessionStore  { return sqlx.NewSessionStore(s.q, dialect) }
+func (s *SQLiteStore) OIDCSigningKeys() store.OIDCSigningKeyStore {
+	return sqlx.NewOIDCSigningKeyStore(s.q, dialect)
+}

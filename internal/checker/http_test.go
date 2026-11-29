@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/YipYap-run/YipYap-FOSS/internal/domain"
 )
@@ -248,5 +249,32 @@ func TestForType(t *testing.T) {
 				t.Errorf("expected non-nil checker for type %s", tt.monitorType)
 			}
 		})
+	}
+}
+
+func TestHTTPCheckReadsAtMost64KB(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 64*1024)
+		for range 32 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfgJSON, _ := json.Marshal(domain.HTTPCheckConfig{Method: "GET", URL: srv.URL, ExpectedStatus: 200})
+
+	start := time.Now()
+	result, err := (&HTTPChecker{}).Check(context.Background(), cfgJSON)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.ResponseBody) != 65536 {
+		t.Errorf("body length = %d, want 65536", len(result.ResponseBody))
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("check took %s, want under 1s", elapsed)
 	}
 }

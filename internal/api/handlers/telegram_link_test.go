@@ -232,6 +232,20 @@ func TestTelegramLinkCodeIsSingleUse(t *testing.T) {
 	}
 }
 
+func TestTelegramLinkCodeRepeatFromSameChat(t *testing.T) {
+	env := newTelegramLinkEnv(t)
+	code := env.createCode(env.orgA, map[string]any{"name": "Ops"})
+	if reply := env.sendMessage(-1001, "group", "First", code.Command); !strings.Contains(reply, "Linked") {
+		t.Fatalf("first reply = %q", reply)
+	}
+	if reply := env.sendMessage(-1001, "group", "First", code.Command); !strings.Contains(reply, "already linked") {
+		t.Fatalf("repeat reply = %q", reply)
+	}
+	if n := len(env.channelsOf(env.orgA)); n != 1 {
+		t.Fatalf("channels = %d", n)
+	}
+}
+
 func TestTelegramLinkCodeExpires(t *testing.T) {
 	env := newTelegramLinkEnv(t)
 	code := env.createCode(env.orgA, map[string]any{"name": "Ops"})

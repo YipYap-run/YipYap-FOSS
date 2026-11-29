@@ -24,31 +24,30 @@ const (
 )
 
 type Monitor struct {
-	ID                 string          `json:"id"`
-	OrgID              string          `json:"org_id"`
-	Name               string          `json:"name"`
-	Type               MonitorType     `json:"type"`
-	Config             json.RawMessage `json:"config"`
-	IntervalSeconds    int             `json:"interval_seconds"`
-	TimeoutSeconds     int             `json:"timeout_seconds"`
-	LatencyWarningMS   int             `json:"latency_warning_ms,omitempty"`
-	LatencyCriticalMS  int             `json:"latency_critical_ms,omitempty"`
-	DownSeverity       Severity        `json:"down_severity,omitempty"`
-	DegradedSeverity   Severity        `json:"degraded_severity,omitempty"`
-	Regions            []string        `json:"regions,omitempty"`
-	EscalationPolicyID string          `json:"escalation_policy_id,omitempty"`
-	HeartbeatToken     string          `json:"heartbeat_token,omitempty"`
-	IntegrationKey     string          `json:"integration_key,omitempty"`
-	RunbookURL         string          `json:"runbook_url,omitempty"`
-	ServiceID          string          `json:"service_id,omitempty"`
-	GroupID            string          `json:"group_id,omitempty"`
-	Description        string          `json:"description,omitempty"`
-	AutoResolve        bool            `json:"auto_resolve"`
-	Muted              bool            `json:"muted"`
-	Enabled            bool            `json:"enabled"`
+	ID                 string            `json:"id"`
+	OrgID              string            `json:"org_id"`
+	Name               string            `json:"name"`
+	Type               MonitorType       `json:"type"`
+	Config             json.RawMessage   `json:"config"`
+	IntervalSeconds    int               `json:"interval_seconds"`
+	TimeoutSeconds     int               `json:"timeout_seconds"`
+	LatencyWarningMS   int               `json:"latency_warning_ms,omitempty"`
+	LatencyCriticalMS  int               `json:"latency_critical_ms,omitempty"`
+	DownSeverity       Severity          `json:"down_severity,omitempty"`
+	DegradedSeverity   Severity          `json:"degraded_severity,omitempty"`
+	EscalationPolicyID string            `json:"escalation_policy_id,omitempty"`
+	HeartbeatToken     string            `json:"heartbeat_token,omitempty"`
+	IntegrationKey     string            `json:"integration_key,omitempty"`
+	RunbookURL         string            `json:"runbook_url,omitempty"`
+	ServiceID          string            `json:"service_id,omitempty"`
+	GroupID            string            `json:"group_id,omitempty"`
+	Description        string            `json:"description,omitempty"`
+	AutoResolve        bool              `json:"auto_resolve"`
+	Muted              bool              `json:"muted"`
+	Enabled            bool              `json:"enabled"`
 	Labels             map[string]string `json:"labels,omitempty"`
-	CreatedAt          time.Time       `json:"created_at"`
-	UpdatedAt          time.Time       `json:"updated_at"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
 }
 
 type MonitorLabel struct {

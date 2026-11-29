@@ -1,7 +1,11 @@
 import { canWrite } from '../../state/permissions.mjs';
 import { currentUser } from '../../state/auth';
 import { useState, useEffect, useRef, useMemo } from 'preact/hooks';
-import { get, post, patch, del } from '../../api/client';
+import { get, post, patch, del, getWithHeaders } from '../../api/client';
+import { fetchMonitorPage, fetchMonitorNames } from '../../api/monitors.mjs';
+import { namesFromLookup } from '../../components/monitor-picker-state.mjs';
+import { monitorPickerOptions, monitorIdsToName } from './maintenance-monitors.mjs';
+import { ChannelCombobox } from '../../components/combobox.jsx';
 import { Modal, LoadingPage, ErrorMessage, EmptyState, formatTime, useToast, ToastContainer } from '../../components/ui';
 import { browserTimeZone, timeZoneGroups, zonedLocalToDate, formatInZone, formatLocalWall, parseLocal } from '../../utils/timezone';
 
@@ -33,10 +37,8 @@ const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const NAME_MAX = 200;
 const DESCRIPTION_MAX = 2000;
 
-// GET /monitors returns at most 100 per page (50 by default). Walk every
-// page so orgs with many monitors can pick any of them and the list does
-// not mislabel windows on later monitors as deleted.
-const MONITOR_PAGE = 100;
+const MONITOR_SUGGESTIONS = 20;
+const MONITOR_SEARCH_DELAY_MS = 250;
 
 // Alert timelines link to a window as /settings/maintenance#mw-<id>.
 export const WINDOW_ANCHOR_PREFIX = 'mw-';
@@ -50,19 +52,6 @@ export function windowIdFromHash(hash) {
     return '';
   }
 }
-const MONITOR_PAGE_CAP = 100;
-
-export async function fetchAllMonitors(getFn = get) {
-  const all = [];
-  for (let page = 0; page < MONITOR_PAGE_CAP; page++) {
-    const d = await getFn(`/monitors?limit=${MONITOR_PAGE}&offset=${page * MONITOR_PAGE}`);
-    const rows = (d && d.monitors) || (Array.isArray(d) ? d : []);
-    all.push(...rows);
-    if (rows.length < MONITOR_PAGE) break;
-  }
-  return all;
-}
-
 const EMPTY_FORM = {
   name: '', description: '', start_at: '', end_at: '', monitor_id: '', public: false,
   suppress_alerts: true, recurrence_type: 'none', recurrence_end_at: '', days_of_week: [], day_of_month: 1,
@@ -271,8 +260,10 @@ export function MaintenanceTab() {
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [editId, setEditId] = useState(null);
-  const [monitors, setMonitors] = useState([]);
+  const [monitorResults, setMonitorResults] = useState([]);
+  const [monitorNames, setMonitorNames] = useState({});
   const [monitorsError, setMonitorsError] = useState(false);
+  const monitorSearchRef = useRef({ timer: null, seq: 0 });
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null);
@@ -301,14 +292,61 @@ export function MaintenanceTab() {
     setLoading(false);
   }
 
-  function loadMonitors() {
-    setMonitorsError(false);
-    return fetchAllMonitors()
-      .then(setMonitors)
-      .catch(() => setMonitorsError(true));
+  function rememberNames(rows) {
+    if (rows.length === 0) return;
+    setMonitorNames(prev => {
+      const next = { ...prev };
+      for (const m of rows) next[m.id] = m.name || m.id;
+      return next;
+    });
   }
 
-  useEffect(() => { load(); loadMonitors(); }, []);
+  function searchMonitors(q) {
+    const search = monitorSearchRef.current;
+    const seq = ++search.seq;
+    setMonitorsError(false);
+    return fetchMonitorPage({ limit: MONITOR_SUGGESTIONS, q }, getWithHeaders)
+      .then(page => {
+        if (seq !== search.seq) return;
+        setMonitorResults(page.monitors);
+        rememberNames(page.monitors);
+      })
+      .catch(() => { if (seq === search.seq) setMonitorsError(true); });
+  }
+
+  function onMonitorQuery(q) {
+    const search = monitorSearchRef.current;
+    clearTimeout(search.timer);
+    search.timer = setTimeout(() => searchMonitors(q), MONITOR_SEARCH_DELAY_MS);
+  }
+
+  async function nameMonitors(ids) {
+    if (ids.length === 0) return;
+    try {
+      const found = await fetchMonitorNames(ids, getWithHeaders);
+      setMonitorNames(prev => ({ ...prev, ...namesFromLookup(ids, found) }));
+    } catch (_) {
+      setMonitorsError(true);
+    }
+  }
+
+  function forgetMonitorName(id) {
+    setMonitorNames(prev => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    nameMonitors([id]);
+  }
+
+  useEffect(() => { load(); }, []);
+
+  useEffect(() => () => clearTimeout(monitorSearchRef.current.timer), []);
+
+  useEffect(() => {
+    const ids = monitorIdsToName(windows, monitorNames);
+    if (ids.length > 0) nameMonitors(ids);
+  }, [windows]);
 
   useEffect(() => {
     const onHash = () => setLinkedId(windowIdFromHash(location.hash));
@@ -334,6 +372,7 @@ export function MaintenanceTab() {
   }, [formError]);
 
   function openCreate() {
+    searchMonitors('');
     setEditId(null);
     setForm({ ...EMPTY_FORM, timezone: viewerZone });
     setFormError(null);
@@ -341,6 +380,7 @@ export function MaintenanceTab() {
   }
 
   function openEdit(w) {
+    searchMonitors('');
     setEditId(w.id);
     setForm(formFromWindow(w));
     setFormError(null);
@@ -372,7 +412,7 @@ export function MaintenanceTab() {
     } catch (e) {
       setSaving(false);
       const p = serverProblem(e);
-      if (p.field === 'monitor') loadMonitors();
+      if (p.field === 'monitor' && form.monitor_id) forgetMonitorName(form.monitor_id);
       setFormError(p);
     }
   }
@@ -414,9 +454,9 @@ export function MaintenanceTab() {
   const set = patchObj => setForm(f => ({ ...f, ...patchObj }));
   const monitorName = id => {
     if (!id) return 'All monitors';
-    const m = monitors.find(x => x.id === id);
-    if (m) return m.name || m.id;
-    return monitorsError ? 'Single monitor' : 'Deleted monitor';
+    const name = monitorNames[id];
+    if (name === null) return 'Deleted monitor';
+    return name || 'Single monitor';
   };
   const errField = formError ? formError.field : '';
   const invalid = field => (errField === field ? 'true' : undefined);
@@ -430,7 +470,7 @@ export function MaintenanceTab() {
     const tb = new Date(b.start_at).getTime();
     return sa === STATUS_ORDER.ended ? tb - ta : ta - tb;
   });
-  const monitorMissing = form.monitor_id && !monitors.some(m => m.id === form.monitor_id);
+  const monitorOptions = monitorPickerOptions(monitorResults, form.monitor_id, monitorNames);
 
   return (
     <div>
@@ -531,7 +571,7 @@ export function MaintenanceTab() {
                   </optgroup>
                 )}
                 {zoneGroups && zoneGroups.groups.map(g => (
-                  <optgroup key={g.region} label={g.region}>
+                  <optgroup key={g.area} label={g.area}>
                     {g.zones.map(z => <option key={z.value} value={z.value}>{z.label}</option>)}
                   </optgroup>
                 ))}
@@ -543,16 +583,19 @@ export function MaintenanceTab() {
             </div>
           </fieldset>
           <div class="form-group">
-            <label for="mw-monitor">Monitor</label>
-            <select id="mw-monitor" value={form.monitor_id} onChange={e => set({ monitor_id: e.target.value })}
-              aria-invalid={invalid('monitor')} aria-describedby={describedBy('monitor', monitorsError ? 'mw-monitor-hint' : '')}>
-              <option value="">All monitors</option>
-              {monitorMissing && <option value={form.monitor_id}>{monitorsError ? 'Current monitor' : 'Deleted monitor'}</option>}
-              {monitors.map(m => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}
-            </select>
+            <label for="mw-monitor" id="mw-monitor-label">Monitor</label>
+            <ChannelCombobox id="mw-monitor" labelId="mw-monitor-label"
+              options={monitorOptions}
+              value={form.monitor_id}
+              onSelect={v => set({ monitor_id: v })}
+              onQuery={onMonitorQuery}
+              placeholder="All monitors"
+              noun="monitor"
+              invalid={!!invalid('monitor')}
+              describedBy={describedBy('monitor', monitorsError ? 'mw-monitor-hint' : '')} />
             {monitorsError && (
               <p id="mw-monitor-hint" class="form-help">
-                Could not load your monitors. <button type="button" class="btn btn-sm btn-outline" onClick={loadMonitors}>Retry</button>
+                Could not load your monitors. <button type="button" class="btn btn-sm btn-outline" onClick={() => { searchMonitors(''); nameMonitors(monitorIdsToName(windows, monitorNames)); }}>Retry</button>
               </p>
             )}
           </div>

@@ -19,7 +19,7 @@ export function setToken(t) {
 // cannot leave the impersonated view.
 const READONLY_WRITE_EXEMPT = new Set(['/auth/logout']);
 
-export async function api(path, options = {}) {
+async function apiResponse(path, options = {}) {
   const { noRedirect, ...fetchOpts } = options;
   const method = (fetchOpts.method || 'GET').toUpperCase();
 
@@ -125,11 +125,17 @@ export async function api(path, options = {}) {
     throw err;
   }
 
-  if (res.status === 204) return null;
-  return res.json();
+  if (res.status === 204) return { body: null, headers: res.headers };
+  return { body: await res.json(), headers: res.headers };
+}
+
+export async function api(path, options = {}) {
+  const { body } = await apiResponse(path, options);
+  return body;
 }
 
 export const get = (path, options) => api(path, options);
+export const getWithHeaders = (path, options) => apiResponse(path, options);
 export const post = (path, body, options) =>
   api(path, { method: 'POST', body: JSON.stringify(body), ...options });
 export const patch = (path, body) =>

@@ -264,3 +264,84 @@ func TestChannelBusHandlerOutlivesPublisherContext(t *testing.T) {
 		}
 	}
 }
+
+func TestChannelBusPullBoundsConcurrency(t *testing.T) {
+	b := NewChannel()
+	defer func() { _ = b.Close() }()
+
+	const concurrency = 3
+	var inside, peak atomic.Int32
+	var handled sync.WaitGroup
+	handled.Add(10)
+
+	err := b.PullSubscribe("work", "workers", func(_ context.Context, msg *Msg) error {
+		defer handled.Done()
+		n := inside.Add(1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		inside.Add(-1)
+		if msg.NumDelivered != 1 {
+			t.Errorf("NumDelivered = %d, want 1", msg.NumDelivered)
+		}
+		return msg.Working()
+	}, WithConcurrency(concurrency))
+	if err != nil {
+		t.Fatalf("PullSubscribe: %v", err)
+	}
+	for range 10 {
+		_ = b.Publish(context.Background(), "work", nil)
+	}
+	handled.Wait()
+
+	if got := peak.Load(); got < 2 || got > concurrency {
+		t.Fatalf("peak concurrent handlers = %d, want 2..%d", got, concurrency)
+	}
+}
+
+func TestInProcessBusUnboundedByDefault(t *testing.T) {
+	b := NewChannel()
+	defer func() { _ = b.Close() }()
+
+	const handlers = 16
+	release := make(chan struct{})
+	defer close(release)
+	allInside := make(chan struct{})
+	var inside atomic.Int32
+
+	err := b.PullSubscribe("work", "workers", func(_ context.Context, msg *Msg) error {
+		if inside.Add(1) == handlers {
+			close(allInside)
+		}
+		<-release
+		return msg.Ack()
+	})
+	if err != nil {
+		t.Fatalf("PullSubscribe: %v", err)
+	}
+	for range handlers {
+		_ = b.Publish(context.Background(), "work", nil)
+	}
+
+	select {
+	case <-allInside:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("only %d of %d handlers ran at once", inside.Load(), handlers)
+	}
+}
+
+func TestMsgWorkingWithoutInProgress(t *testing.T) {
+	if err := (&Msg{}).Working(); err != nil {
+		t.Fatalf("Working on a msg without InProgress: %v", err)
+	}
+	var calls int
+	m := &Msg{InProgress: func() error { calls++; return nil }}
+	_ = m.Working()
+	if calls != 1 {
+		t.Fatalf("InProgress calls = %d, want 1", calls)
+	}
+}

@@ -15,9 +15,28 @@ func AlertBroadcastSubject(subject string) string {
 	return AlertBroadcastPrefix + subject
 }
 
+func MonitorBroadcastSubject(orgID string) string {
+	return AlertBroadcastPrefix + "monitor." + orgID
+}
+
+func CheckBroadcastSubject(monitorID string) string {
+	return AlertBroadcastPrefix + "check." + monitorID
+}
+
 type subscription struct {
-	handler Handler
-	queue   string // empty for broadcast subscribers
+	handler     Handler
+	withHeaders headerHandler
+	queue       string // empty for broadcast subscribers
+}
+
+type headerHandler func(ctx context.Context, subject string, data []byte, headers map[string]string) error
+
+func (s subscription) deliver(ctx context.Context, subject string, data []byte, headers map[string]string) {
+	if s.withHeaders != nil {
+		_ = s.withHeaders(ctx, subject, data, headers)
+		return
+	}
+	_ = s.handler(ctx, subject, data)
 }
 
 // Handler is a callback invoked when a message arrives on a subject.
